@@ -1,0 +1,39 @@
+# AxonDesk — Project Memory
+
+Persistent context for all agents working on this repo. Read `AGENTS.md`, `project/MISSION_AND_FEATURES.md`, `project/UI_DESIGN_SYSTEM.md`, and `project/ARCHITECTURE.md` first — they are frozen and non-negotiable.
+
+## Project identity
+
+- **Name:** AxonDesk
+- **Purpose:** Remote management hub for Windows PCs — compact PWA dashboard + MCP-accessible desktop agent.
+- **Architecture:**
+  - Edge Hub: **Cloudflare Workers + SQLite-backed Durable Objects** (`hub/worker/`, Hono router, class `AxonHubDO`).
+  - Dashboard: React + Vite PWA in `hub/src` (component-driven, zero page CSS).
+  - Desktop Agent: **Python packaged with Nuitka** → `AxonDesk.exe` (`agent/`), WSS client with hardware guardrails.
+
+## Phase status
+
+| Phase | Scope | Status |
+|---|---|---|
+| Phase 1 | Monorepo layout, docs (`MEMORY.md`, `ARCHITECTURE.md`, `README.md`), base configs, `.gitignore` | ✅ Complete |
+| Doc Freeze | `project/MISSION_AND_FEATURES.md` created (11-section A-to-Z spec); `README.md` rewritten for public release; `AGENTS.md` read-first rule + this file updated | ✅ Complete |
+| Doc Folders | `notes/` (dev-time plans/logs), `docs/` (user guides) created; `project/README.md` + `MANIFEST.md` added; AGENTS.md §3 mandates docs upkeep on every change | ✅ Complete |
+| GitHub Docs | Audited Vib Tools author master context; added LICENSE (MIT © Vib Tools), AUTHORS.md, CONTRIBUTING.md, CHANGELOG.md, SECURITY.md; rewrote README.md SEO-friendly with full A-Z feature list and author/contact block | ✅ Complete |
+| Phase 2+ | Worker runtime, agent runtime, UI data wiring | Pending |
+
+## Locked UI rules (summary — full contract in `project/UI_DESIGN_SYSTEM.md`)
+
+- Font: `"Segoe UI", system-ui, -apple-system, sans-serif` ONLY; weights 400/500 only (no 700+).
+- No `box-shadow`, no glows, no heavy highlights — 1px `--border-color` separation only.
+- Border radius ≤ 4px (`--radius-sm: 2px`, `--radius-md: 4px`).
+- Compact, high-density, developer-tool aesthetic; zero decorative/helper text.
+- Light & Dark themes via `[data-theme]` — color tokens only; geometry/typography identical.
+- 100% component-driven: pages/sections use only `components/ui` + `components/layout`; NO inline `style={{}}`, `<style>` tags, or custom CSS.
+- Unique reload-safe URL per view via `src/router/AppRouter.jsx` (history API, no redirects on refresh).
+- Every action reports via global `Toast` + exact unmodified backend/agent message — never masked.
+
+## Key contracts
+
+- `project/MISSION_AND_FEATURES.md` — **FROZEN** A-to-Z product/engineering spec; mandatory read before any phase. Defines scope, personas, feature matrix, examples, and anti-hallucination guardrails.
+- `project/ARCHITECTURE.md` — SQLite schema, `/ws/agent` WebSocket protocol, `/mcp/:deviceId` endpoints, 5-layer hardware guardrails.
+- `MEMORY.md` (this file) — persistent project state; update the Phase table as work lands.

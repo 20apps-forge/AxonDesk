@@ -1,0 +1,120 @@
+# AxonDesk Architecture Specification
+
+Frozen technical contract between the Edge Hub and Desktop Agent. Later phases must implement exactly this — deviations require updating this document first.
+
+## 1. Topology
+
+```
+ChatGPT / Claude ──MCP (Streamable HTTP)──> Cloudflare Worker ──WSS──> AxonDesk.exe (Windows agent)
+                                                    │
+                                                    └── Static Assets: PWA dashboard (React)
+```
+
+- **Edge Hub** (`hub/worker/`): Hono on Cloudflare Workers. One SQLite-backed Durable Object (`AxonHubDO`, binding `HUB_DO`) holds all device state, the live agent sockets, and command logs.
+- **Desktop Agent** (`agent/`): Python → Nuitka onefile `AxonDesk.exe`. Dials OUT to `wss://<hub>/ws/agent` (survives NAT; no inbound ports), executes whitelisted tools under hardware guardrails, optional system tray via `pystray`.
+
+## 2. SQLite Schema (inside `AxonHubDO`)
+
+```sql
+CREATE TABLE devices (
+  id           TEXT PRIMARY KEY,
+  name         TEXT,
+  token_hash   TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'offline',   -- online | degraded | offline | paused
+  os_info      TEXT,
+  cpu_percent  REAL,
+  ram_percent  REAL,
+  ram_used_mb  REAL,
+  ram_total_mb REAL,
+  last_seen    TEXT,
+  paused       INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT NOT NULL
+);
+
+CREATE TABLE command_logs (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id     TEXT NOT NULL,
+  tool_name     TEXT NOT NULL,
+  summary       TEXT,
+  status        TEXT NOT NULL,                    -- ok | error | timeout | rejected
+  duration_ms   INTEGER,
+  error_message TEXT,
+  created_at    TEXT NOT NULL
+);
+```
+
+## 3. WebSocket Protocol — `GET /ws/agent`
+
+Agent connects with `?device_id=<id>&token=<device_token>`. All frames are JSON.
+
+### 3.1 `auth` (agent → hub, first frame)
+
+```json
+{ "type": "auth", "device_id": "pc-01", "token": "<device_token>", "name": "Office-PC", "os_info": "Windows 11 Pro" }
+```
+Hub validates `sha256(token)` against `devices.token_hash`; replies `auth_ok` or closes with `auth_failed`.
+
+### 3.2 `heartbeat` (agent → hub, every 10s)
+
+```json
+{ "type": "heartbeat", "device_id": "pc-01",
+  "cpu_percent": 12.4, "ram_percent": 41.0,
+  "ram_used_mb": 6560, "ram_total_mb": 16384,
+  "agent_state": "online" }
+```
+Updates `devices` telemetry columns + `last_seen`. Missed 3 heartbeats (30s) → `status = 'offline'`.
+
+### 3.3 `tool_request` (hub → agent)
+
+```json
+{ "type": "tool_request", "request_id": "uuid", "tool": "execute_command", "args": { "command": "dir" } }
+```
+
+### 3.4 `tool_response` (agent → hub)
+
+```json
+{ "type": "tool_response", "request_id": "uuid", "ok": true,
+  "result": { "stdout": "...", "stderr": "", "exit_code": 0 },
+  "error": null }
+```
+`ok:false` carries the EXACT error string in `error`. Hub writes a `command_logs` row and returns the message verbatim to the caller/toast.
+
+### 3.5 `file_chunk` (both directions)
+
+```json
+{ "type": "file_chunk", "transfer_id": "uuid", "seq": 0, "total": 12,
+  "name": "report.pdf", "op": "push" | "pull", "data": "<base64 256KB chunk>" }
+```
+Final chunk flagged with `seq == total - 1`; hub/agent ACKs per chunk. SHA-256 verified at completion.
+
+## 4. MCP Endpoints — `/mcp/:deviceId`
+
+- Transport: **Streamable HTTP** (JSON-RPC 2.0 over POST; SSE optional).
+- Auth: `?token=<device_token>` query param OR `Authorization: Bearer <device_token>` header. Validated against `devices.token_hash`.
+- Standard methods: `initialize`, `tools/list`, `tools/call`, `ping`.
+
+### Tools
+
+| Tool | Args | Result |
+|---|---|---|
+| `get_system_info` | — | `{ os_info, cpu_percent, ram_percent, ram_used_mb, ram_total_mb, agent_state }` |
+| `execute_command` | `{ command, timeout_sec? }` | `{ stdout, stderr, exit_code }` |
+| `read_file` | `{ path }` | `{ content, size, truncated }` |
+| `write_file` | `{ path, content_base64 }` | `{ bytes_written }` |
+| `list_directory` | `{ path }` | `{ entries: [{ name, type, size }] }` |
+| `delete_path` | `{ path }` | `{ deleted: true }` |
+
+Every `tools/call` result is `{ ok, message, data? }` where `message` is the exact agent/hub response.
+
+## 5. Five-Layer Hardware Guardrails (agent-side, mandatory)
+
+1. **Pre-execution circuit breaker** — sample `psutil` every 2s; if RAM > 85% or CPU > 90% sustained 10s → `DEGRADED`; new tool requests rejected with exact message `"Agent busy: resource threshold exceeded"`; auto-recover after 30s clear.
+2. **Low-priority execution** — all subprocesses spawned with `creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS` on Windows.
+3. **Single-task semaphore** — `max_concurrent = 1`; extra requests queue or reject with `"Agent busy: task in progress"`.
+4. **Hard timeout + tree kill** — default 15s, max 30s; on expiry `taskkill /PID <pid> /T /F` kills the whole process tree; result `status = "timeout"`.
+5. **Output caps** — file reads capped at 100 KB / 500 lines; stdout+stderr capped at 32 KB (truncate marker appended).
+
+## 6. Dashboard Contract (unchanged UI freeze)
+
+- Routes: `/`, `/devices`, `/devices/:id`, `/files`, `/logs`, `/settings` — refresh-safe via history router.
+- All visuals via `src/components/ui` + `globals.css`; exact backend/agent `message` strings shown verbatim in toasts and log rows.

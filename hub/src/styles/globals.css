@@ -1,0 +1,185 @@
+/* ==========================================================================
+   AxonDesk Global Design Tokens — SINGLE SOURCE OF TRUTH
+   Frozen rules: no shadows, no glows, 1px borders, radius <= 4px,
+   one font, weights 400/500 only. Theme switching changes COLOR TOKENS
+   ONLY — geometry, spacing, and typography are identical in both themes.
+   ========================================================================== */
+
+:root,
+[data-theme="light"] {
+  /* Surfaces & borders (neutral scale) */
+  --bg-app: #f4f5f7;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-hover: #eef0f3;
+  --bg-subtle: #f8f9fb;
+  --border-color: #d9dce1;
+  --border-color-strong: #b8bdc7;
+
+  /* Text */
+  --text-primary: #1c1f26;
+  --text-secondary: #5b6270;
+  --text-muted: #9aa1ad;
+  --text-inverse: #ffffff;
+
+  /* Primary accent (soft) */
+  --primary: #4f6ef7;
+  --primary-hover: #3f5ce0;
+  --primary-soft: #e8edfd;
+  --primary-text: #ffffff;
+
+  /* Semantic status */
+  --success: #1f9d55;
+  --success-bg: #e3f4ea;
+  --warning: #b7791f;
+  --warning-bg: #fdf0d9;
+  --error: #d64545;
+  --error-bg: #fbe4e4;
+  --info: #3a7bd5;
+  --info-bg: #e3eefb;
+
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-app: #14161b;
+  --bg-surface: #1b1e25;
+  --bg-elevated: #22262f;
+  --bg-hover: #262a33;
+  --bg-subtle: #1e222a;
+  --border-color: #2e333d;
+  --border-color-strong: #3d434f;
+
+  --text-primary: #e6e8ec;
+  --text-secondary: #9aa1ad;
+  --text-muted: #6b7280;
+  --text-inverse: #14161b;
+
+  --primary: #6b8afd;
+  --primary-hover: #7f9bff;
+  --primary-soft: #232b45;
+  --primary-text: #ffffff;
+
+  --success: #3fb96f;
+  --success-bg: #17301f;
+  --warning: #d9a03f;
+  --warning-bg: #33270f;
+  --error: #e56464;
+  --error-bg: #3a1d1d;
+  --info: #5b9be8;
+  --info-bg: #16273a;
+
+  color-scheme: dark;
+}
+
+/* ==========================================================================
+   Typography — ONE FONT ONLY, weights 400/500 only
+   ========================================================================== */
+
+:root {
+  --font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-size-xs: 11px;
+  --font-size-sm: 12px;
+  --font-size-md: 13px;
+  --font-size-lg: 15px;
+  --font-size-xl: 18px;
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+}
+
+/* ==========================================================================
+   Spacing, sizing, radius, borders — IDENTICAL IN BOTH THEMES
+   ========================================================================== */
+
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --border-width: 1px;
+
+  --header-height: 44px;
+  --sidebar-width: 200px;
+  --bottom-nav-height: 52px;
+  --control-height-sm: 26px;
+  --control-height-md: 32px;
+
+  /* Zero-shadow law: this must always be none */
+  --shadow-none: none;
+}
+
+/* ==========================================================================
+   Reset & base
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  box-shadow: none !important;
+  text-shadow: none !important;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: var(--font-family);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-regular);
+  color: var(--text-primary);
+  background: var(--bg-app);
+  -webkit-font-smoothing: antialiased;
+  line-height: 1.45;
+}
+
+h1, h2, h3, h4, h5, h6, p {
+  margin: 0;
+}
+
+button {
+  font-family: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+input, select, textarea {
+  font-family: inherit;
+  font-size: inherit;
+}
+
+a {
+  color: var(--primary);
+  text-decoration: none;
+}
+
+a:hover {
+  color: var(--primary-hover);
+}
+
+/* Thin scrollbars, neutral */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-color-strong) transparent;
+}
+
+::selection {
+  background: var(--primary-soft);
+  color: var(--text-primary);
+}
+
+/* Focus visibility — border-based, no glow */
+:focus-visible {
+  outline: var(--border-width) solid var(--primary);
+  outline-offset: 1px;
+}

@@ -1,0 +1,18 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+.wrangler/
+.dev.vars
+
+# Python
+__pycache__/
+*.pyc
+agent/config.json
+agent/*.exe
+
+# Nuitka build artifacts
+*.build/
+*.dist/
+*.onefile-build/

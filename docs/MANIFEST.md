@@ -1,0 +1,27 @@
+# docs/ — Manifest
+
+Index of all files in this folder. Update whenever a guide is added/removed.
+
+| File | Status | Purpose |
+|---|---|---|
+| `README.md` | Active | Folder purpose, rules, planned structure |
+| `MANIFEST.md` | Active | This index |
+
+## Planned guides (written as features ship)
+
+| Guide | Status | Covers |
+|---|---|---|
+| `getting-started/deploy-hub.md` | Planned | Cloudflare deploy, ADMIN_KEY, custom domain |
+| `getting-started/setup-agent.md` | Planned | config.json, AxonDesk.exe, first connection |
+| `getting-started/connect-ai-client.md` | Planned | ChatGPT/Claude MCP URL setup |
+| `dashboard/devices.md` | Planned | Device list, detail page, pause/revoke |
+| `dashboard/files.md` | Planned | Dropzone upload flow |
+| `dashboard/logs.md` | Planned | Command log reading |
+| `dashboard/settings.md` | Planned | Settings page options |
+| `agent/usage.md` | Planned | Agent config, tray, reconnect behavior |
+
+## Changelog
+
+| Date | Entry | File(s) |
+|---|---|---|
+| 2026-11-30 | Folder created; guide index planned | `README.md`, `MANIFEST.md` |
