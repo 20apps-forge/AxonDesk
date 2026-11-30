@@ -87,6 +87,7 @@ export interface CommandLogRow {
   status: string;
   duration_ms: number | null;
   error_message: string | null;
+  output: string | null;
   created_at: string;
 }
 
@@ -102,14 +103,39 @@ interface PendingResult {
   result?: unknown;
   error?: string | null;
   output?: string;
+  _ts?: number;
 }
 
 const CHUNK_CHAR_SIZE = 256 * 1024;
+const MAX_FILES_PER_BATCH = 20;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_BATCH_BYTES = 10 * 1024 * 1024;
 const HEARTBEAT_STALE_MS = 30_000;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 30_000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const PBKDF2_ITERS = 100_000;
+
+function formatToolOutput(result: unknown, fallbackOutput?: string): string | null {
+  if (typeof fallbackOutput === "string" && fallbackOutput.length > 0) {
+    return fallbackOutput.slice(0, 32768);
+  }
+  if (!result || typeof result !== "object") return null;
+  const r = result as Record<string, unknown>;
+  if (typeof r.output === "string" && r.output.length > 0) {
+    return r.output.slice(0, 32768);
+  }
+  const parts: string[] = [];
+  if (typeof r.stdout === "string" && r.stdout) parts.push(r.stdout);
+  if (typeof r.stderr === "string" && r.stderr) parts.push(`[stderr]\n${r.stderr}`);
+  if (parts.length > 0) return parts.join("\n").slice(0, 32768);
+  if (typeof r.content === "string") return r.content.slice(0, 32768);
+  try {
+    return JSON.stringify(result).slice(0, 32768);
+  } catch {
+    return null;
+  }
+}
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes)
@@ -243,6 +269,7 @@ export class AxonHubDO {
   private ctx: DurableObjectState;
   private env: Env;
   private pending = new Map<string, (res: PendingResult) => void>();
+  private timedOutRequests = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -300,6 +327,7 @@ export class AxonHubDO {
           status        TEXT NOT NULL,
           duration_ms   INTEGER,
           error_message TEXT,
+          output        TEXT,
           created_at    TEXT NOT NULL
         )
       `);
@@ -321,6 +349,13 @@ export class AxonHubDO {
         } catch {
           /* column already exists */
         }
+      }
+
+      const logCols = this.ctx.storage.sql
+        .exec<{ name: string }>(`PRAGMA table_info(command_logs)`)
+        .toArray();
+      if (!logCols.some((col) => col.name === "output")) {
+        this.ctx.storage.sql.exec(`ALTER TABLE command_logs ADD COLUMN output TEXT`);
       }
 
       const defaults: Array<[string, string]> = [
@@ -471,10 +506,17 @@ export class AxonHubDO {
       if (path === "/internal/admin/users" && request.method === "GET") {
         return this.handleAdminListUsers();
       }
+      if (path === "/internal/admin/users" && request.method === "POST") {
+        return await this.handleAdminCreateUser(await request.json().catch(() => ({})));
+      }
       const adminUserMatch = path.match(/^\/internal\/admin\/users\/([^/]+)$/);
       if (adminUserMatch && request.method === "PATCH") {
         const targetId = decodeURIComponent(adminUserMatch[1]);
         return this.handleAdminUpdateUser(targetId, await request.json().catch(() => ({})));
+      }
+      if (adminUserMatch && request.method === "DELETE") {
+        const targetId = decodeURIComponent(adminUserMatch[1]);
+        return this.handleAdminDeleteUser(targetId, await request.json().catch(() => ({})));
       }
       if (path === "/internal/admin/devices" && request.method === "GET") {
         return this.handleAdminListDevices();
@@ -534,13 +576,12 @@ export class AxonHubDO {
       }
       authenticated = true;
       userId = check.userId!;
-    }
-
-    for (const existing of this.getDeviceSockets(deviceId)) {
-      try {
-        existing.close(1000, "Superseded by new connection");
-      } catch {
-        /* ignore */
+      for (const existing of this.getDeviceSockets(deviceId)) {
+        try {
+          existing.close(1000, "Superseded by new connection");
+        } catch {
+          /* ignore */
+        }
       }
     }
 
@@ -562,6 +603,18 @@ export class AxonHubDO {
         now,
         deviceId
       );
+      try {
+        server.send(
+          JSON.stringify({
+            type: "auth_ok",
+            device_id: deviceId,
+            paused: row?.paused === 1,
+            guardrails: this.getGuardrailsPayload(),
+          })
+        );
+      } catch {
+        /* ignore if client awaits explicit auth response */
+      }
     }
 
     return new Response(null, { status: 101, webSocket: client });
@@ -600,6 +653,15 @@ export class AxonHubDO {
         return;
       }
 
+      for (const existing of this.getDeviceSockets(deviceId)) {
+        if (existing === ws) continue;
+        try {
+          existing.close(1000, "Superseded by new connection");
+        } catch {
+          /* ignore */
+        }
+      }
+
       cws.serializeAttachment?.({
         deviceId,
         userId: check.userId!,
@@ -626,7 +688,14 @@ export class AxonHubDO {
         deviceId
       );
 
-      ws.send(JSON.stringify({ type: "auth_ok", device_id: deviceId }));
+      ws.send(
+        JSON.stringify({
+          type: "auth_ok",
+          device_id: deviceId,
+          paused: row?.paused === 1,
+          guardrails: this.getGuardrailsPayload(),
+        })
+      );
       return;
     }
 
@@ -713,8 +782,12 @@ export class AxonHubDO {
       if (resolver) {
         this.pending.delete(requestId);
         resolver(resolved);
-      } else {
-        await this.ctx.storage.put(`pending:${requestId}`, resolved);
+      } else if (!this.timedOutRequests.has(requestId)) {
+        await this.ctx.storage.put(`pending:${requestId}`, {
+          ...resolved,
+          _ts: Date.now(),
+        });
+        await this.ensureCleanupAlarm();
       }
     }
   }
@@ -723,9 +796,9 @@ export class AxonHubDO {
     const cws = ws as unknown as CloudflareWebSocket;
     const attachment = cws.deserializeAttachment?.() as WsAttachment | undefined;
     const deviceId = attachment?.deviceId;
-    if (!deviceId) return;
+    if (!deviceId || !attachment?.authenticated) return;
 
-    const remaining = this.getDeviceSockets(deviceId).filter((s) => s !== ws);
+    const remaining = this.getAuthenticatedDeviceSockets(deviceId).filter((s) => s !== ws);
     if (remaining.length === 0) {
       const row = this.findDevice(deviceId);
       if (row && row.paused !== 1) {
@@ -736,6 +809,38 @@ export class AxonHubDO {
 
   async webSocketError(ws: WebSocket): Promise<void> {
     await this.webSocketClose(ws);
+  }
+
+  async alarm(): Promise<void> {
+    const cutoff = Date.now() - 60_000;
+    const pendingEntries = await this.ctx.storage.list<PendingResult>({ prefix: "pending:" });
+    const expiredKeys: string[] = [];
+    let hasNewer = false;
+
+    for (const [key, value] of pendingEntries.entries()) {
+      if (typeof value?._ts !== "number" || value._ts < cutoff) {
+        expiredKeys.push(key);
+      } else {
+        hasNewer = true;
+      }
+    }
+    for (const key of expiredKeys) {
+      await this.ctx.storage.delete(key);
+    }
+
+    const reqCutoff = Date.now() - 120_000;
+    for (const [reqId, ts] of this.timedOutRequests.entries()) {
+      if (ts < reqCutoff) {
+        this.timedOutRequests.delete(reqId);
+      }
+    }
+
+    if (hasNewer || this.timedOutRequests.size > 0) {
+      const alarmStorage = this.ctx.storage as unknown as {
+        setAlarm?: (scheduledTime: number) => Promise<void>;
+      };
+      await alarmStorage.setAlarm?.(Date.now() + 60_000);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -749,6 +854,42 @@ export class AxonHubDO {
 
   private getDeviceSockets(deviceId: string): WebSocket[] {
     return this.ctx.getWebSockets(deviceId);
+  }
+
+  private getAuthenticatedDeviceSockets(deviceId: string): WebSocket[] {
+    return this.ctx.getWebSockets(deviceId).filter((ws) => {
+      const att = (ws as unknown as CloudflareWebSocket).deserializeAttachment?.() as
+        | WsAttachment
+        | undefined;
+      return Boolean(att?.authenticated);
+    });
+  }
+
+  private getGuardrailsPayload(): {
+    max_ram_percent: number;
+    max_cpu_percent: number;
+    default_timeout_sec: number;
+  } {
+    const settings = this.readSettings();
+    const ram = Number(settings.default_max_ram || "85");
+    const cpu = Number(settings.default_max_cpu || "90");
+    const timeout = Number(settings.default_timeout_sec || "15");
+    return {
+      max_ram_percent: Number.isFinite(ram) ? Math.min(Math.max(ram, 50), 99) : 85,
+      max_cpu_percent: Number.isFinite(cpu) ? Math.min(Math.max(cpu, 50), 99) : 90,
+      default_timeout_sec: Number.isFinite(timeout) ? Math.min(Math.max(Math.round(timeout), 1), 30) : 15,
+    };
+  }
+
+  private async ensureCleanupAlarm(): Promise<void> {
+    const alarmStorage = this.ctx.storage as unknown as {
+      getAlarm?: () => Promise<number | null>;
+      setAlarm?: (scheduledTime: number) => Promise<void>;
+    };
+    const existing = await alarmStorage.getAlarm?.();
+    if (!existing) {
+      await alarmStorage.setAlarm?.(Date.now() + 60_000);
+    }
   }
 
   private findDevice(deviceId: string): DeviceRow | null {
@@ -843,11 +984,12 @@ export class AxonHubDO {
     summary: string,
     status: "ok" | "error" | "timeout" | "rejected",
     durationMs: number,
-    errorMessage: string | null
+    errorMessage: string | null,
+    output: string | null = null
   ): void {
     this.ctx.storage.sql.exec(
-      `INSERT INTO command_logs (user_id, device_id, tool_name, summary, status, duration_ms, error_message, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO command_logs (user_id, device_id, tool_name, summary, status, duration_ms, error_message, output, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       userId,
       deviceId,
       toolName,
@@ -855,6 +997,7 @@ export class AxonHubDO {
       status,
       durationMs,
       errorMessage,
+      output ? output.slice(0, 32768) : null,
       new Date().toISOString()
     );
   }
@@ -865,13 +1008,13 @@ export class AxonHubDO {
     frame: Record<string, unknown>,
     timeoutMs: number
   ): Promise<PendingResult & { timedOut?: boolean }> {
-    const sockets = this.getDeviceSockets(deviceId);
+    const sockets = this.getAuthenticatedDeviceSockets(deviceId);
     const ws = sockets[sockets.length - 1];
     if (!ws) {
       return { ok: false, message: `Device '${deviceId}' is offline.` };
     }
 
-    const boundedTimeout = Math.min(Math.max(timeoutMs, 1000), MAX_TIMEOUT_MS);
+    const boundedTimeout = Math.min(Math.max(timeoutMs, 1000), MAX_TIMEOUT_MS + 3000);
 
     return await new Promise<PendingResult & { timedOut?: boolean }>((resolve) => {
       let settled = false;
@@ -887,6 +1030,14 @@ export class AxonHubDO {
       this.pending.set(requestId, finish);
 
       const timer = setTimeout(() => {
+        const now = Date.now();
+        this.timedOutRequests.set(requestId, now);
+        for (const [oldId, ts] of this.timedOutRequests.entries()) {
+          if (now - ts > 120_000) {
+            this.timedOutRequests.delete(oldId);
+          }
+        }
+        void this.ensureCleanupAlarm();
         finish({
           ok: false,
           timedOut: true,
@@ -915,14 +1066,26 @@ export class AxonHubDO {
   // Public & Auth Handlers
   // ---------------------------------------------------------------------------
 
+  private isDeviceLiveOnline(row: Pick<DeviceRow, "id" | "paused" | "last_seen">): boolean {
+    if (row.paused === 1) return false;
+    if (this.getAuthenticatedDeviceSockets(row.id).length === 0) return false;
+    if (row.last_seen) {
+      const ageMs = Date.now() - Date.parse(row.last_seen);
+      if (!Number.isNaN(ageMs) && ageMs > HEARTBEAT_STALE_MS) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private handlePublicStatus(): Response {
     const settings = this.readSettings();
     const deviceRows = this.ctx.storage.sql
-      .exec<{ id: string }>(`SELECT id FROM devices`)
+      .exec<Pick<DeviceRow, "id" | "paused" | "last_seen">>(`SELECT id, paused, last_seen FROM devices`)
       .toArray();
     let activeAgents = 0;
     for (const d of deviceRows) {
-      if (this.getDeviceSockets(d.id).length > 0) activeAgents += 1;
+      if (this.isDeviceLiveOnline(d)) activeAgents += 1;
     }
     return Response.json({
       ok: true,
@@ -1189,6 +1352,12 @@ export class AxonHubDO {
   }
 
   private async handleAdminKeySession(): Promise<Response> {
+    if (!this.getSetupState().initialized) {
+      return Response.json(
+        { ok: false, message: "Initial admin setup must be completed first." },
+        { status: 403 }
+      );
+    }
     const token = await this.issueSession("admin-key", "admin");
     const adminUser: PublicUser = {
       id: "admin-key",
@@ -1326,7 +1495,7 @@ export class AxonHubDO {
       )
       .toArray();
     const devices = rows.map((row) =>
-      toPublicDevice(row, this.getDeviceSockets(row.id).length > 0)
+      toPublicDevice(row, this.isDeviceLiveOnline(row))
     );
     return Response.json({
       ok: true,
@@ -1412,7 +1581,7 @@ export class AxonHubDO {
     return Response.json({
       ok: true,
       message: `Device '${deviceId}' loaded.`,
-      device: toPublicDevice(row, this.getDeviceSockets(row.id).length > 0),
+      device: toPublicDevice(row, this.isDeviceLiveOnline(row)),
     });
   }
 
@@ -1464,7 +1633,8 @@ export class AxonHubDO {
     }
 
     const nextPaused = typeof paused === "boolean" ? paused : row.paused !== 1;
-    const hasSocket = this.getDeviceSockets(deviceId).length > 0;
+    const authSockets = this.getAuthenticatedDeviceSockets(deviceId);
+    const hasSocket = authSockets.length > 0;
     const nextStatus = nextPaused ? "paused" : hasSocket ? "online" : "offline";
 
     this.ctx.storage.sql.exec(
@@ -1475,7 +1645,7 @@ export class AxonHubDO {
       userId
     );
 
-    for (const ws of this.getDeviceSockets(deviceId)) {
+    for (const ws of authSockets) {
       try {
         ws.send(JSON.stringify({ type: "control", action: nextPaused ? "pause" : "resume" }));
       } catch {
@@ -1549,7 +1719,7 @@ export class AxonHubDO {
         ok: r.status === "ok",
         duration_ms: r.duration_ms,
         message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
-        output: r.error_message || r.summary || "",
+        output: r.output || r.error_message || "",
       })),
     });
   }
@@ -1585,11 +1755,11 @@ export class AxonHubDO {
 
     if (row.paused === 1) {
       const msg = `Device '${deviceId}' is paused.`;
-      this.writeLog(logUserId, deviceId, tool, summary, "rejected", Date.now() - started, msg);
+      this.writeLog(logUserId, deviceId, tool, summary, "rejected", Date.now() - started, msg, msg);
       return Response.json({ ok: false, message: msg }, { status: 423 });
     }
 
-    if (tool === "get_system_info" && this.getDeviceSockets(deviceId).length === 0) {
+    if (tool === "get_system_info" && this.getAuthenticatedDeviceSockets(deviceId).length === 0) {
       return Response.json(
         {
           ok: row.last_seen !== null,
@@ -1610,13 +1780,15 @@ export class AxonHubDO {
       );
     }
 
-    const settings = this.readSettings();
-    const defaultTimeoutSec = Number(settings.default_timeout_sec || "15");
+    const guardrails = this.getGuardrailsPayload();
     const requestedTimeout = Number(args.timeout_sec);
-    const timeoutMs =
+    const effectiveTimeoutSec =
       Number.isFinite(requestedTimeout) && requestedTimeout > 0
-        ? Math.min(requestedTimeout * 1000, MAX_TIMEOUT_MS)
-        : Math.min(Math.max(defaultTimeoutSec * 1000, 1000), MAX_TIMEOUT_MS);
+        ? Math.min(Math.max(Math.round(requestedTimeout), 1), 30)
+        : guardrails.default_timeout_sec;
+    const forwardedArgs =
+      tool === "execute_command" ? { ...args, timeout_sec: effectiveTimeoutSec } : args;
+    const dispatchTimeoutMs = effectiveTimeoutSec * 1000 + 3000;
 
     const requestId = crypto.randomUUID();
     const res = await this.dispatchToAgent(
@@ -1626,9 +1798,9 @@ export class AxonHubDO {
         type: "tool_request",
         request_id: requestId,
         tool,
-        args,
+        args: forwardedArgs,
       },
-      timeoutMs || DEFAULT_TIMEOUT_MS
+      dispatchTimeoutMs || DEFAULT_TIMEOUT_MS
     );
 
     const logStatus: "ok" | "error" | "timeout" = res.ok
@@ -1637,6 +1809,8 @@ export class AxonHubDO {
         ? "timeout"
         : "error";
 
+    const outputText = formatToolOutput(res.result, res.output) ?? (res.ok ? null : res.message);
+
     this.writeLog(
       logUserId,
       deviceId,
@@ -1644,7 +1818,8 @@ export class AxonHubDO {
       summary,
       logStatus,
       Date.now() - started,
-      res.ok ? null : res.message
+      res.ok ? null : res.message,
+      outputText
     );
 
     const status = res.ok ? 200 : res.timedOut ? 504 : 502;
@@ -1652,7 +1827,13 @@ export class AxonHubDO {
       {
         ok: res.ok,
         message: res.message,
-        data: res.result ?? (res.output !== undefined ? { output: res.output } : undefined),
+        data:
+          res.result ??
+          (res.output !== undefined
+            ? { output: res.output }
+            : outputText !== null
+              ? { output: outputText }
+              : undefined),
       },
       { status }
     );
@@ -1675,6 +1856,32 @@ export class AxonHubDO {
       );
     }
 
+    if (files.length > MAX_FILES_PER_BATCH) {
+      return Response.json(
+        { ok: false, message: `Max ${MAX_FILES_PER_BATCH} files allowed per batch.` },
+        { status: 400 }
+      );
+    }
+
+    let totalDecodedBytes = 0;
+    for (const file of files) {
+      const b64 = String(file?.data || "");
+      const approxBytes = Math.floor((b64.length * 3) / 4);
+      if (approxBytes > MAX_FILE_BYTES) {
+        return Response.json(
+          { ok: false, message: `File '${file?.name || "upload"}' exceeds the 5 MB transfer limit.` },
+          { status: 413 }
+        );
+      }
+      totalDecodedBytes += approxBytes;
+    }
+    if (totalDecodedBytes > MAX_BATCH_BYTES) {
+      return Response.json(
+        { ok: false, message: "Total upload batch exceeds the 10 MB transfer limit." },
+        { status: 413 }
+      );
+    }
+
     const row = this.findDevice(deviceId);
     if (!row || row.user_id !== userId) {
       return Response.json(
@@ -1685,13 +1892,13 @@ export class AxonHubDO {
 
     if (row.paused === 1) {
       const msg = `Device '${deviceId}' is paused.`;
-      this.writeLog(userId, deviceId, "file_chunk", `${files.length} file(s)`, "rejected", 0, msg);
+      this.writeLog(userId, deviceId, "file_chunk", `${files.length} file(s)`, "rejected", 0, msg, msg);
       return Response.json({ ok: false, message: msg }, { status: 423 });
     }
 
-    if (this.getDeviceSockets(deviceId).length === 0) {
+    if (this.getAuthenticatedDeviceSockets(deviceId).length === 0) {
       const msg = `Device '${deviceId}' is offline.`;
-      this.writeLog(userId, deviceId, "file_chunk", `${files.length} file(s)`, "error", 0, msg);
+      this.writeLog(userId, deviceId, "file_chunk", `${files.length} file(s)`, "error", 0, msg, msg);
       return Response.json({ ok: false, message: msg }, { status: 503 });
     }
 
@@ -1719,6 +1926,7 @@ export class AxonHubDO {
             total: totalChunks,
             name: file.name,
             remote_path: body.remotePath || file.name,
+            multi_file: files.length > 1,
             op: "push",
             data: chunkData,
           },
@@ -1742,7 +1950,8 @@ export class AxonHubDO {
         `${file.name} -> ${body.remotePath || file.name}`,
         fileOk ? "ok" : "error",
         Date.now() - started,
-        fileOk ? null : fileMsg
+        fileOk ? null : fileMsg,
+        fileMsg
       );
       results.push({ name: file.name, ok: fileOk, message: fileMsg });
     }
@@ -1770,11 +1979,11 @@ export class AxonHubDO {
       this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM users`).toArray()[0]
         ?.cnt ?? 0;
     const deviceRows = this.ctx.storage.sql
-      .exec<{ id: string }>(`SELECT id FROM devices`)
+      .exec<Pick<DeviceRow, "id" | "paused" | "last_seen">>(`SELECT id, paused, last_seen FROM devices`)
       .toArray();
     let activeAgents = 0;
     for (const d of deviceRows) {
-      if (this.getDeviceSockets(d.id).length > 0) activeAgents += 1;
+      if (this.isDeviceLiveOnline(d)) activeAgents += 1;
     }
     const totalCalls =
       this.ctx.storage.sql
@@ -1813,43 +2022,95 @@ export class AxonHubDO {
 
   private handleAdminUpdateUser(
     targetId: string,
-    body: { status?: string; max_devices?: number; role?: string }
+    body: { status?: string; max_devices?: number; role?: string; actorId?: string }
   ): Response {
-    const target = this.findUserById(targetId);
-    if (!target) {
+    let validationError: string | null = null;
+    let notFound = false;
+
+    this.ctx.storage.transactionSync(() => {
+      const target = this.findUserById(targetId);
+      if (!target) {
+        notFound = true;
+        return;
+      }
+
+      const nextStatus =
+        body.status === "active" || body.status === "suspended" ? body.status : target.status;
+      const nextRole =
+        body.role === "user" || body.role === "admin" ? body.role : target.role;
+
+      if (body.status !== undefined && body.status !== "active" && body.status !== "suspended") {
+        validationError = "Status must be active or suspended.";
+        return;
+      }
+      if (body.role !== undefined && body.role !== "user" && body.role !== "admin") {
+        validationError = "Role must be admin or user.";
+        return;
+      }
+
+      const isSelf = Boolean(body.actorId && body.actorId === target.id);
+      if (isSelf && (nextStatus !== "active" || nextRole !== "admin")) {
+        validationError = "You cannot disable or demote your own active admin account.";
+        return;
+      }
+
+      const activeAdmins =
+        this.ctx.storage.sql
+          .exec<{ count: number }>(
+            `SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND status = 'active'`
+          )
+          .toArray()[0]?.count ?? 0;
+
+      const losingActiveAdmin =
+        target.role === "admin" &&
+        target.status === "active" &&
+        (nextStatus !== "active" || nextRole !== "admin");
+
+      if (losingActiveAdmin && activeAdmins <= 1) {
+        validationError = "At least one active admin account must remain.";
+        return;
+      }
+
+      if (body.status === "active" || body.status === "suspended") {
+        this.ctx.storage.sql.exec(`UPDATE users SET status = ? WHERE id = ?`, body.status, targetId);
+        if (body.status === "suspended") {
+          this.ctx.storage.sql.exec(`DELETE FROM sessions WHERE user_id = ?`, targetId);
+        }
+      }
+
+      if (typeof body.max_devices === "number" && body.max_devices >= 0 && body.max_devices <= 500) {
+        this.ctx.storage.sql.exec(
+          `UPDATE users SET max_devices = ? WHERE id = ?`,
+          Math.floor(body.max_devices),
+          targetId
+        );
+      }
+
+      if (body.role === "user" || body.role === "admin") {
+        this.ctx.storage.sql.exec(`UPDATE users SET role = ? WHERE id = ?`, body.role, targetId);
+      }
+    });
+
+    if (notFound) {
       return Response.json({ ok: false, message: "User not found." }, { status: 404 });
     }
+    if (validationError) {
+      return Response.json({ ok: false, message: validationError }, { status: 400 });
+    }
 
-    if (body.status === "active" || body.status === "suspended") {
-      this.ctx.storage.sql.exec(`UPDATE users SET status = ? WHERE id = ?`, body.status, targetId);
-      if (body.status === "suspended") {
-        // Revoke active sessions and disconnect devices for suspended user
-        this.ctx.storage.sql.exec(`DELETE FROM sessions WHERE user_id = ?`, targetId);
-        const userDevices = this.ctx.storage.sql
-          .exec<{ id: string }>(`SELECT id FROM devices WHERE user_id = ?`, targetId)
-          .toArray();
-        for (const d of userDevices) {
-          for (const ws of this.getDeviceSockets(d.id)) {
-            try {
-              ws.close(4003, "User suspended by administrator");
-            } catch {
-              /* ignore */
-            }
+    if (body.status === "suspended") {
+      const userDevices = this.ctx.storage.sql
+        .exec<{ id: string }>(`SELECT id FROM devices WHERE user_id = ?`, targetId)
+        .toArray();
+      for (const d of userDevices) {
+        for (const ws of this.getDeviceSockets(d.id)) {
+          try {
+            ws.close(4003, "User suspended by administrator");
+          } catch {
+            /* ignore */
           }
         }
       }
-    }
-
-    if (typeof body.max_devices === "number" && body.max_devices >= 0 && body.max_devices <= 500) {
-      this.ctx.storage.sql.exec(
-        `UPDATE users SET max_devices = ? WHERE id = ?`,
-        Math.floor(body.max_devices),
-        targetId
-      );
-    }
-
-    if (body.role === "user" || body.role === "admin") {
-      this.ctx.storage.sql.exec(`UPDATE users SET role = ? WHERE id = ?`, body.role, targetId);
     }
 
     const updated = this.findUserById(targetId)!;
@@ -1857,6 +2118,152 @@ export class AxonHubDO {
       ok: true,
       message: `Updated user ${updated.email}.`,
       user: toPublicUser(updated),
+    });
+  }
+
+  private async handleAdminCreateUser(body: {
+    name?: string;
+    email?: string;
+    password?: string;
+    role?: string;
+    max_devices?: number;
+  }): Promise<Response> {
+    const name = String(body.name || "").trim();
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = String(body.password || "");
+    const role = body.role === "admin" ? "admin" : body.role === undefined || body.role === "user" ? "user" : "";
+    const maxDevicesRaw = body.max_devices !== undefined ? Number(body.max_devices) : 5;
+    const maxDevices = Number.isFinite(maxDevicesRaw)
+      ? Math.max(0, Math.min(500, Math.floor(maxDevicesRaw)))
+      : 5;
+
+    if (name.length < 2 || name.length > 80) {
+      return Response.json(
+        { ok: false, message: "Name must be between 2 and 80 characters." },
+        { status: 400 }
+      );
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return Response.json(
+        { ok: false, message: "Enter a valid email address." },
+        { status: 400 }
+      );
+    }
+    if (password.length < 8 || password.length > 128) {
+      return Response.json(
+        { ok: false, message: "Password must be between 8 and 128 characters." },
+        { status: 400 }
+      );
+    }
+    if (!role) {
+      return Response.json(
+        { ok: false, message: "Role must be admin or user." },
+        { status: 400 }
+      );
+    }
+
+    const passwordHash = await hashPassword(password);
+    const id = `usr_${randomHex(8)}`;
+    const now = new Date().toISOString();
+
+    let duplicate = false;
+    this.ctx.storage.transactionSync(() => {
+      if (this.findUserByEmail(email)) {
+        duplicate = true;
+        return;
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO users (id, name, email, password_hash, role, status, max_devices, created_at)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+        id,
+        name,
+        email,
+        passwordHash,
+        role,
+        maxDevices,
+        now
+      );
+    });
+
+    if (duplicate) {
+      return Response.json(
+        { ok: false, message: "An account with this email already exists." },
+        { status: 409 }
+      );
+    }
+
+    const created = this.findUserById(id)!;
+    return Response.json(
+      {
+        ok: true,
+        message: `Created ${role} account for ${created.email}.`,
+        user: toPublicUser(created, 0),
+      },
+      { status: 201 }
+    );
+  }
+
+  private handleAdminDeleteUser(targetId: string, body: { actorId?: string }): Response {
+    let notFound = false;
+    let validationError: string | null = null;
+    let deletedEmail = "";
+    let ownedDeviceIds: string[] = [];
+
+    this.ctx.storage.transactionSync(() => {
+      const target = this.findUserById(targetId);
+      if (!target) {
+        notFound = true;
+        return;
+      }
+      if (body.actorId && body.actorId === target.id) {
+        validationError = "You cannot delete your own active admin account.";
+        return;
+      }
+      if (target.role === "admin" && target.status === "active") {
+        const activeAdmins =
+          this.ctx.storage.sql
+            .exec<{ count: number }>(
+              `SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND status = 'active'`
+            )
+            .toArray()[0]?.count ?? 0;
+        if (activeAdmins <= 1) {
+          validationError = "At least one active admin account must remain.";
+          return;
+        }
+      }
+
+      deletedEmail = target.email;
+      ownedDeviceIds = this.ctx.storage.sql
+        .exec<{ id: string }>(`SELECT id FROM devices WHERE user_id = ?`, targetId)
+        .toArray()
+        .map((r) => r.id);
+
+      this.ctx.storage.sql.exec(`DELETE FROM sessions WHERE user_id = ?`, targetId);
+      this.ctx.storage.sql.exec(`DELETE FROM command_logs WHERE user_id = ?`, targetId);
+      this.ctx.storage.sql.exec(`DELETE FROM devices WHERE user_id = ?`, targetId);
+      this.ctx.storage.sql.exec(`DELETE FROM users WHERE id = ?`, targetId);
+    });
+
+    if (notFound) {
+      return Response.json({ ok: false, message: "User not found." }, { status: 404 });
+    }
+    if (validationError) {
+      return Response.json({ ok: false, message: validationError }, { status: 400 });
+    }
+
+    for (const devId of ownedDeviceIds) {
+      for (const ws of this.getDeviceSockets(devId)) {
+        try {
+          ws.close(4003, "User deleted by administrator");
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    return Response.json({
+      ok: true,
+      message: `Deleted user ${deletedEmail}.`,
     });
   }
 
@@ -1870,7 +2277,7 @@ export class AxonHubDO {
       )
       .toArray();
     const devices = rows.map((row) =>
-      toPublicDevice(row, this.getDeviceSockets(row.id).length > 0, row.owner_email)
+      toPublicDevice(row, this.isDeviceLiveOnline(row), row.owner_email)
     );
     return Response.json({
       ok: true,
@@ -1888,23 +2295,39 @@ export class AxonHubDO {
       );
     }
     const nextPaused = typeof paused === "boolean" ? paused : true;
-    const sockets = this.getDeviceSockets(deviceId);
+    const allSockets = this.getDeviceSockets(deviceId);
+    const authSockets = this.getAuthenticatedDeviceSockets(deviceId);
 
     if (nextPaused) {
-      for (const ws of sockets) {
+      for (const ws of allSockets) {
         try {
-          ws.send(JSON.stringify({ type: "control", action: "kill" }));
+          ws.send(
+            JSON.stringify({
+              type: "control",
+              action: "pause",
+              reason: "Force disconnected by administrator",
+            })
+          );
           ws.close(4002, "Force disconnected by administrator");
+        } catch {
+          /* ignore */
+        }
+      }
+    } else {
+      for (const ws of authSockets) {
+        try {
+          ws.send(JSON.stringify({ type: "control", action: "resume" }));
         } catch {
           /* ignore */
         }
       }
     }
 
+    const hasLiveSocket = !nextPaused && authSockets.length > 0;
     this.ctx.storage.sql.exec(
       `UPDATE devices SET paused = ?, status = ? WHERE id = ?`,
       nextPaused ? 1 : 0,
-      nextPaused ? "paused" : "offline",
+      nextPaused ? "paused" : hasLiveSocket ? "online" : "offline",
       deviceId
     );
     this.writeLog(
@@ -1923,7 +2346,7 @@ export class AxonHubDO {
       message: nextPaused
         ? `Emergency kill executed on '${deviceId}'.`
         : `Device '${deviceId}' resumed by admin.`,
-      device: toPublicDevice(updated, false),
+      device: toPublicDevice(updated, hasLiveSocket),
     });
   }
 
@@ -1957,7 +2380,7 @@ export class AxonHubDO {
         ok: r.status === "ok",
         duration_ms: r.duration_ms,
         message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
-        output: r.error_message || r.summary || "",
+        output: r.output || r.error_message || "",
       })),
     });
   }
@@ -1997,6 +2420,24 @@ export class AxonHubDO {
         k,
         v
       );
+    }
+
+    const guardrails = this.getGuardrailsPayload();
+    const broadcastFrame = JSON.stringify({
+      type: "control",
+      action: "update_guardrails",
+      guardrails,
+    });
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = (ws as unknown as CloudflareWebSocket).deserializeAttachment?.() as
+        | WsAttachment
+        | undefined;
+      if (!att?.authenticated) continue;
+      try {
+        ws.send(broadcastFrame);
+      } catch {
+        /* ignore */
+      }
     }
 
     return Response.json({

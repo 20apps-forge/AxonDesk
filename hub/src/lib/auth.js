@@ -1,7 +1,9 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { resolveAuthMode } from "../auth/authLogic";
+import { buildApiUrl, normalizeHubBaseUrl } from "./apiHelpers";
 
 const AuthContext = createContext(null);
+const HUB_URL_STORAGE_KEY = "axondesk.hubUrl";
 
 // Held strictly in JS memory (never localStorage or sessionStorage).
 let memoryAccessToken = null;
@@ -12,6 +14,14 @@ export function getAuthToken() {
 
 export function setAuthToken(token) {
   memoryAccessToken = token || null;
+}
+
+function getStoredHubUrl() {
+  try {
+    return normalizeHubBaseUrl(localStorage.getItem(HUB_URL_STORAGE_KEY) || "");
+  } catch {
+    return "";
+  }
 }
 
 async function loadDemo() {
@@ -30,7 +40,8 @@ async function authFetch(path, { method = "GET", body } = {}) {
   }
 
   try {
-    const res = await fetch(`/api/auth${path}`, {
+    const url = buildApiUrl(getStoredHubUrl(), `/api/auth${path}`);
+    const res = await fetch(url, {
       method,
       headers,
       credentials: "include",
@@ -57,6 +68,7 @@ async function authFetch(path, { method = "GET", body } = {}) {
 export function AuthProvider({ children }) {
   const [ready, setReady] = useState(false);
   const [initialized, setInitialized] = useState(null);
+  const [authError, setAuthError] = useState(null);
   const [user, setUser] = useState(null);
   const mode = resolveAuthMode(import.meta.env);
 
@@ -66,6 +78,7 @@ export function AuthProvider({ children }) {
         const demo = await loadDemo();
         const setupRes = await demo.getSetupStatus();
         const isInit = Boolean(setupRes?.initialized);
+        setAuthError(null);
         setInitialized(isInit);
         if (!isInit) {
           setUser(null);
@@ -76,11 +89,13 @@ export function AuthProvider({ children }) {
       } else {
         const setupRes = await authFetch("/setup-status");
         if (!setupRes || setupRes.ok !== true) {
-          setInitialized(true);
+          setInitialized(null);
+          setAuthError(setupRes?.message || "Unable to verify Hub initialization status.");
           setAuthToken(null);
           setUser(null);
           return;
         }
+        setAuthError(null);
         const isInit = Boolean(setupRes.initialized);
         setInitialized(isInit);
         if (!isInit) {
@@ -96,8 +111,9 @@ export function AuthProvider({ children }) {
           setUser(null);
         }
       }
-    } catch {
-      setInitialized(true);
+    } catch (err) {
+      setInitialized(null);
+      setAuthError(err instanceof Error ? err.message : "Unable to verify Hub initialization status.");
       setUser(null);
     } finally {
       setReady(true);
@@ -113,6 +129,7 @@ export function AuthProvider({ children }) {
       const demo = await loadDemo();
       const res = await demo.completeInitialSetup({ email, password });
       if (res.ok && res.user) {
+        setAuthError(null);
         setInitialized(true);
         setUser(res.user);
       }
@@ -125,6 +142,7 @@ export function AuthProvider({ children }) {
     const token = res.sessionToken || res.token;
     if (res.ok && token) setAuthToken(token);
     if (res.ok && res.user) {
+      setAuthError(null);
       setInitialized(true);
       setUser(res.user);
     }
@@ -199,6 +217,7 @@ export function AuthProvider({ children }) {
     () => ({
       ready,
       initialized,
+      authError,
       mode,
       user,
       isAuthenticated: Boolean(user),
@@ -214,6 +233,7 @@ export function AuthProvider({ children }) {
     [
       ready,
       initialized,
+      authError,
       mode,
       user,
       refreshSession,

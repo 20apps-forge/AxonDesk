@@ -153,16 +153,23 @@ export function UserDevicesPage({
     const ram = typeof device.ram_percent === "number" ? `${device.ram_percent.toFixed(1)}%` : "—";
 
     const handleDetailPause = async () => {
-      const res = await onTogglePause?.(device.id, !device.paused);
-      toast.report({
-        action: device.paused ? "device.resume" : "device.pause",
-        deviceId: device.id,
-        status: res?.ok === false ? "error" : "ok",
-        message: res?.message ?? "Device updated.",
-      });
+      if (busy) return;
+      setBusy(true);
+      try {
+        const res = await onTogglePause?.(device.id, !device.paused);
+        toast.report({
+          action: device.paused ? "device.resume" : "device.pause",
+          deviceId: device.id,
+          status: res?.ok === false ? "error" : "ok",
+          message: res?.message ?? "Device updated.",
+        });
+      } finally {
+        setBusy(false);
+      }
     };
 
     const handleDetailRotate = async () => {
+      if (busy) return;
       const res = await handleRotate(device.id);
       toast.report({
         action: "device.rotate_token",
@@ -173,14 +180,20 @@ export function UserDevicesPage({
     };
 
     const handleDetailDelete = async () => {
-      const res = await onDelete?.(device.id);
-      toast.report({
-        action: "device.delete",
-        deviceId: device.id,
-        status: res?.ok === false ? "error" : "ok",
-        message: res?.message ?? "Device removed.",
-      });
-      if (res?.ok !== false) navigate("/users/devices");
+      if (busy) return;
+      setBusy(true);
+      try {
+        const res = await onDelete?.(device.id);
+        toast.report({
+          action: "device.delete",
+          deviceId: device.id,
+          status: res?.ok === false ? "error" : "ok",
+          message: res?.message ?? "Device removed.",
+        });
+        if (res?.ok !== false) navigate("/users/devices");
+      } finally {
+        setBusy(false);
+      }
     };
 
     return (
@@ -194,14 +207,14 @@ export function UserDevicesPage({
             <Badge tone={STATUS_TONE[device.status] || "neutral"}>{device.status}</Badge>
           </div>
           <div className="table-actions">
-            <Button size="sm" variant="secondary" loading={busy} onClick={handleDetailRotate}>
+            <Button size="sm" variant="secondary" loading={busy} disabled={busy} onClick={handleDetailRotate}>
               <Icon name="refresh" size={12} /> Rotate token
             </Button>
-            <Button size="sm" variant="secondary" onClick={handleDetailPause}>
+            <Button size="sm" variant="secondary" loading={busy} disabled={busy} onClick={handleDetailPause}>
               <Icon name={device.paused ? "play" : "pause"} size={12} />
               {device.paused ? "Resume" : "Pause"}
             </Button>
-            <Button size="sm" variant="danger" onClick={handleDetailDelete}>
+            <Button size="sm" variant="danger" loading={busy} disabled={busy} onClick={handleDetailDelete}>
               <Icon name="trash" size={12} /> Remove
             </Button>
           </div>

@@ -1,7 +1,15 @@
 import { AdminUsersTable } from "../../components/sections/AdminUsersTable";
 import { Button, Icon, Text } from "../../components/ui";
 
-export function AdminUsersPage({ users = [], loading = false, onRefresh, onUpdateUser }) {
+export function AdminUsersPage({
+  users = [],
+  currentUserId = "",
+  loading = false,
+  onRefresh,
+  onCreateUser,
+  onUpdateUser,
+  onDeleteUser,
+}) {
   return (
     <div className="page">
       <div className="page__header">
@@ -10,7 +18,14 @@ export function AdminUsersPage({ users = [], loading = false, onRefresh, onUpdat
           <Icon name="refresh" size={12} /> Refresh
         </Button>
       </div>
-      <AdminUsersTable users={users} loading={loading} onUpdateUser={onUpdateUser} />
+      <AdminUsersTable
+        users={users}
+        currentUserId={currentUserId}
+        loading={loading}
+        onCreateUser={onCreateUser}
+        onUpdateUser={onUpdateUser}
+        onDeleteUser={onDeleteUser}
+      />
     </div>
   );
 }

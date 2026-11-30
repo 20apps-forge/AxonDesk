@@ -1,8 +1,9 @@
 {
-  "hub_ws_url": "wss://your-hub.workers.dev/ws/agent",
+  "hub_ws_url": "wss://pc.sotflo.com/ws/agent",
   "device_id": "my-pc",
   "device_token": "change-me",
   "max_ram_percent": 85,
   "max_cpu_percent": 90,
-  "cmd_timeout_sec": 15
+  "cmd_timeout_sec": 15,
+  "allowed_directories": []
 }

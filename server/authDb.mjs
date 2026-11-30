@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const HEARTBEAT_STALE_MS = 30_000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function normalizeEmail(email) {
@@ -49,36 +50,113 @@ export function hashPassword(password) {
 }
 
 export function verifyPassword(password, storedHash) {
-  if (typeof storedHash !== "string" || !storedHash.startsWith("scrypt:")) {
-    return false;
+  if (typeof storedHash !== "string") return false;
+
+  if (storedHash.startsWith("scrypt:")) {
+    const parts = storedHash.split(":");
+    if (parts.length !== 3) return false;
+    const [, salt, hexHash] = parts;
+    if (!salt || !hexHash) return false;
+    try {
+      const computed = crypto.scryptSync(String(password), salt, 64);
+      const expected = Buffer.from(hexHash, "hex");
+      if (computed.length !== expected.length) return false;
+      return crypto.timingSafeEqual(computed, expected);
+    } catch {
+      return false;
+    }
   }
-  const parts = storedHash.split(":");
-  if (parts.length !== 3) return false;
-  const [, salt, hexHash] = parts;
-  if (!salt || !hexHash) return false;
-  try {
-    const computed = crypto.scryptSync(String(password), salt, 64);
-    const expected = Buffer.from(hexHash, "hex");
-    if (computed.length !== expected.length) return false;
-    return crypto.timingSafeEqual(computed, expected);
-  } catch {
-    return false;
+
+  if (storedHash.startsWith("pbkdf2$")) {
+    const parts = storedHash.split("$");
+    if (parts.length !== 4) return false;
+    const iterations = Number(parts[1]);
+    const saltHex = parts[2];
+    const hexHash = parts[3];
+    if (!Number.isFinite(iterations) || iterations < 10_000 || !saltHex || !hexHash) return false;
+    try {
+      const computed = crypto.pbkdf2Sync(
+        String(password),
+        Buffer.from(saltHex, "hex"),
+        iterations,
+        32,
+        "sha256"
+      );
+      const expected = Buffer.from(hexHash, "hex");
+      if (computed.length !== expected.length) return false;
+      return crypto.timingSafeEqual(computed, expected);
+    } catch {
+      return false;
+    }
   }
+
+  return false;
 }
 
-function toPublicUser(row) {
+function virtualAdminKeyUser(createdAt = new Date().toISOString()) {
+  return {
+    id: "admin-key",
+    name: "System Administrator",
+    email: "admin@system.local",
+    role: "admin",
+    status: "active",
+    active: true,
+    max_devices: 100,
+    created_at: createdAt,
+    createdAt,
+    lastLoginAt: null,
+  };
+}
+
+function toPublicUser(row, deviceCount) {
   if (!row) return null;
-  const active = Boolean(row.active);
+  const active = Boolean(row.active) && (row.status ? row.status === "active" : true);
+  const status = active ? "active" : "suspended";
   return {
     id: row.id,
     name: row.name,
     email: row.email,
     role: row.role,
-    status: active ? "active" : "suspended",
+    status,
     active,
-    max_devices: 5,
+    max_devices: Number(row.max_devices ?? 5),
+    created_at: row.created_at,
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at ?? null,
+    ...(deviceCount !== undefined ? { device_count: deviceCount } : {}),
+  };
+}
+
+function toPublicDevice(row, hasLiveSocket, ownerEmail) {
+  let effectiveStatus = row.status || "offline";
+  if (row.paused === 1) {
+    effectiveStatus = "paused";
+  } else if (!hasLiveSocket) {
+    effectiveStatus = "offline";
+  } else if (row.last_seen) {
+    const ageMs = Date.now() - Date.parse(row.last_seen);
+    if (!Number.isNaN(ageMs) && ageMs > HEARTBEAT_STALE_MS) {
+      effectiveStatus = "offline";
+    }
+  }
+
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    ...(ownerEmail ? { owner_email: ownerEmail } : {}),
+    name: row.name || row.id,
+    hostname: row.name || row.id,
+    status: effectiveStatus,
+    os: row.os_info ?? null,
+    os_info: row.os_info ?? null,
+    cpu_percent: row.cpu_percent ?? null,
+    ram_percent: row.ram_percent ?? null,
+    ram_used_mb: row.ram_used_mb ?? null,
+    ram_total_mb: row.ram_total_mb ?? null,
+    lastSeen: row.last_seen ?? null,
+    last_seen: row.last_seen ?? null,
+    paused: row.paused === 1,
+    created_at: row.created_at,
   };
 }
 
@@ -101,6 +179,8 @@ export function createAuthDb({
       email TEXT NOT NULL UNIQUE,
       role TEXT NOT NULL CHECK (role IN ('admin', 'user')),
       active INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'active',
+      max_devices INTEGER NOT NULL DEFAULT 5,
       password_hash TEXT NOT NULL,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
@@ -109,13 +189,48 @@ export function createAuthDb({
 
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL,
+      role TEXT NOT NULL DEFAULT 'user',
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+    CREATE TABLE IF NOT EXISTS devices (
+      id           TEXT PRIMARY KEY,
+      user_id      TEXT NOT NULL DEFAULT 'system',
+      name         TEXT,
+      token_hash   TEXT NOT NULL,
+      status       TEXT NOT NULL DEFAULT 'offline',
+      os_info      TEXT,
+      cpu_percent  REAL,
+      ram_percent  REAL,
+      ram_used_mb  REAL,
+      ram_total_mb REAL,
+      last_seen    TEXT,
+      paused       INTEGER NOT NULL DEFAULT 0,
+      created_at   TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id);
+
+    CREATE TABLE IF NOT EXISTS command_logs (
+      id            INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id       TEXT NOT NULL DEFAULT 'system',
+      device_id     TEXT NOT NULL,
+      tool_name     TEXT NOT NULL,
+      summary       TEXT,
+      status        TEXT NOT NULL,
+      duration_ms   INTEGER,
+      error_message TEXT,
+      output        TEXT,
+      created_at    TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_command_logs_user_id ON command_logs(user_id);
+    CREATE INDEX IF NOT EXISTS idx_command_logs_device_id ON command_logs(device_id);
 
     CREATE TABLE IF NOT EXISTS system_settings (
       key TEXT PRIMARY KEY,
@@ -124,7 +239,58 @@ export function createAuthDb({
 
     INSERT OR IGNORE INTO system_settings (key, value) VALUES ('setup_completed', 'false');
     INSERT OR IGNORE INTO system_settings (key, value) VALUES ('registration_enabled', 'true');
+    INSERT OR IGNORE INTO system_settings (key, value) VALUES ('default_max_ram', '85');
+    INSERT OR IGNORE INTO system_settings (key, value) VALUES ('default_max_cpu', '90');
+    INSERT OR IGNORE INTO system_settings (key, value) VALUES ('default_timeout_sec', '15');
   `);
+
+  // Safe migrations for existing SQLite databases created prior to Phase 01 unification
+  for (const alter of [
+    `ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
+    `ALTER TABLE users ADD COLUMN max_devices INTEGER NOT NULL DEFAULT 5`,
+    `ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
+    `ALTER TABLE command_logs ADD COLUMN output TEXT`,
+  ]) {
+    try {
+      db.exec(alter);
+    } catch {
+      /* column already exists */
+    }
+  }
+
+  // If an older DB created sessions with REFERENCES users(id), migrate sessions table cleanly
+  // so virtual break-glass 'admin-key' sessions work without creating fake rows in users.
+  try {
+    const fks = db.prepare("PRAGMA foreign_key_list(sessions)").all();
+    if (Array.isArray(fks) && fks.length > 0) {
+      db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE sessions_v2 (
+          token_hash TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'user',
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL
+        );
+        INSERT INTO sessions_v2 (token_hash, user_id, role, created_at, expires_at)
+        SELECT token_hash, user_id, COALESCE(role, 'user'), created_at, expires_at FROM sessions;
+        DROP TABLE sessions;
+        ALTER TABLE sessions_v2 RENAME TO sessions;
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+        COMMIT;
+      `);
+    }
+  } catch {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // Keep existing active/status columns consistent
+  db.exec(`UPDATE users SET status = CASE WHEN active = 1 THEN 'active' ELSE 'suspended' END WHERE status IS NULL OR status NOT IN ('active', 'suspended')`);
 
   function configuredAdminKey() {
     return String(getAdminKey() || "").trim();
@@ -132,7 +298,7 @@ export function createAuthDb({
 
   function countActiveAdmins() {
     const row = db
-      .prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND active = 1")
+      .prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND active = 1 AND status = 'active'")
       .get();
     return Number(row?.count || 0);
   }
@@ -148,15 +314,15 @@ export function createAuthDb({
     db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(new Date().toISOString());
   }
 
-  function createSession(userId) {
+  function createSession(userId, role = "user") {
     pruneExpiredSessions();
     const token = crypto.randomBytes(32).toString("base64url");
     const tokenHash = sha256Hex(token);
     const now = new Date();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
     db.prepare(
-      "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"
-    ).run(tokenHash, userId, now.toISOString(), expiresAt);
+      "INSERT INTO sessions (token_hash, user_id, role, created_at, expires_at) VALUES (?, ?, ?, ?, ?)"
+    ).run(tokenHash, userId, role, now.toISOString(), expiresAt);
     return { token, expiresAt };
   }
 
@@ -172,6 +338,13 @@ export function createAuthDb({
     ).run(key, String(value));
   }
 
+  function readSettings() {
+    const rows = db.prepare("SELECT key, value FROM system_settings").all();
+    const out = {};
+    for (const r of rows) out[r.key] = String(r.value);
+    return out;
+  }
+
   function getSetupStatus() {
     const setupCompleted = getSetting("setup_completed", "false");
     const adminCount = countAllAdmins();
@@ -184,13 +357,23 @@ export function createAuthDb({
     };
   }
 
-  function getPublicStatus() {
+  function getPublicStatus(hasLiveSocketFn = () => false) {
     const regEnabled = getSetting("registration_enabled", "true") !== "false";
+    const rows = db.prepare("SELECT * FROM devices").all();
+    let activeAgents = 0;
+    for (const row of rows) {
+      if (row.paused !== 1 && hasLiveSocketFn(row.id)) {
+        const ageMs = row.last_seen ? Date.now() - Date.parse(row.last_seen) : 0;
+        if (Number.isNaN(ageMs) || ageMs <= HEARTBEAT_STALE_MS) {
+          activeAgents += 1;
+        }
+      }
+    }
     return {
       ok: true,
       service: "online",
-      active_agents: 0,
-      total_devices: 0,
+      active_agents: activeAgents,
+      total_devices: rows.length,
       registration_enabled: regEnabled,
     };
   }
@@ -234,20 +417,20 @@ export function createAuthDb({
       const id = crypto.randomUUID();
       const passwordHash = hashPassword(password);
       db.prepare(
-        `INSERT INTO users (id, name, email, role, active, password_hash, created_at, updated_at, last_login_at)
-         VALUES (?, ?, ?, 'admin', 1, ?, ?, ?, ?)`
+        `INSERT INTO users (id, name, email, role, active, status, max_devices, password_hash, created_at, updated_at, last_login_at)
+         VALUES (?, ?, ?, 'admin', 1, 'active', 5, ?, ?, ?, ?)`
       ).run(id, cleanName, cleanEmail, passwordHash, now, now, now);
 
       setSetting("setup_completed", "true");
       const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
       db.exec("COMMIT");
 
-      const session = createSession(id);
+      const session = createSession(id, "admin");
       return {
         ok: true,
         status: 201,
         message: "Admin account created. System is now live.",
-        user: toPublicUser(userRow),
+        user: toPublicUser(userRow, 0),
         sessionToken: session.token,
         token: session.token,
       };
@@ -293,20 +476,20 @@ export function createAuthDb({
       const id = crypto.randomUUID();
       const passwordHash = hashPassword(password);
       db.prepare(
-        `INSERT INTO users (id, name, email, role, active, password_hash, created_at, updated_at, last_login_at)
-         VALUES (?, ?, ?, 'admin', 1, ?, ?, ?, ?)`
+        `INSERT INTO users (id, name, email, role, active, status, max_devices, password_hash, created_at, updated_at, last_login_at)
+         VALUES (?, ?, ?, 'admin', 1, 'active', 5, ?, ?, ?, ?)`
       ).run(id, cleanName, cleanEmail, passwordHash, now, now, now);
 
       setSetting("setup_completed", "true");
       const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
       db.exec("COMMIT");
 
-      const session = createSession(id);
+      const session = createSession(id, "admin");
       return {
         ok: true,
         status: 201,
         message: "Initial admin account created.",
-        user: toPublicUser(userRow),
+        user: toPublicUser(userRow, 0),
         token: session.token,
       };
     } catch (err) {
@@ -326,47 +509,19 @@ export function createAuthDb({
 
     const cleanEmail = normalizeEmail(email);
     const userRow = db.prepare("SELECT * FROM users WHERE email = ?").get(cleanEmail);
-    const configured = configuredAdminKey();
-    const matchesEnvAdminKey = configured.length > 0 && safeEqualText(password, configured);
 
-    if (!userRow) {
-      if (matchesEnvAdminKey) {
-        const now = new Date().toISOString();
-        const id = crypto.randomUUID();
-        const nameFromEmail = cleanEmail.split("@")[0] || "Admin";
-        db.prepare(
-          `INSERT INTO users (id, name, email, role, active, password_hash, created_at, updated_at, last_login_at)
-           VALUES (?, ?, ?, 'admin', 1, ?, ?, ?, ?)`
-        ).run(id, nameFromEmail, cleanEmail, hashPassword(password), now, now, now);
-        const created = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
-        const session = createSession(id);
-        return {
-          ok: true,
-          status: 200,
-          message: `Signed in as ${created.email}.`,
-          user: toPublicUser(created),
-          token: session.token,
-        };
-      }
+    if (!userRow || !verifyPassword(password, userRow.password_hash)) {
       return { ok: false, status: 401, message: "Invalid email or password." };
     }
 
-    if (!userRow.active) {
+    if (!userRow.active || userRow.status === "suspended") {
       return { ok: false, status: 403, message: "Account is disabled. Contact an administrator." };
-    }
-
-    const validPassword =
-      verifyPassword(password, userRow.password_hash) ||
-      (userRow.role === "admin" && matchesEnvAdminKey);
-
-    if (!validPassword) {
-      return { ok: false, status: 401, message: "Invalid email or password." };
     }
 
     const now = new Date().toISOString();
     db.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").run(now, now, userRow.id);
     const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(userRow.id);
-    const session = createSession(userRow.id);
+    const session = createSession(userRow.id, updated.role);
 
     return {
       ok: true,
@@ -379,6 +534,9 @@ export function createAuthDb({
 
   function loginAdmin({ adminKey, email, password }) {
     if (typeof adminKey === "string" && adminKey.trim()) {
+      if (!getSetupStatus().initialized) {
+        return { ok: false, status: 403, message: "Initial admin setup must be completed first." };
+      }
       const configured = configuredAdminKey();
       if (!configured) {
         return { ok: false, status: 503, message: "Server ADMIN_KEY is not configured." };
@@ -386,24 +544,13 @@ export function createAuthDb({
       if (!safeEqualText(adminKey.trim(), configured)) {
         return { ok: false, status: 401, message: "Invalid administrator key." };
       }
-      let adminRow = db
-        .prepare("SELECT * FROM users WHERE role = 'admin' AND active = 1 ORDER BY created_at ASC LIMIT 1")
-        .get();
-      if (!adminRow) {
-        const now = new Date().toISOString();
-        const id = "admin-key";
-        db.prepare(
-          `INSERT OR IGNORE INTO users (id, name, email, role, active, password_hash, created_at, updated_at, last_login_at)
-           VALUES (?, 'System Administrator', 'admin@system.local', 'admin', 1, ?, ?, ?, ?)`
-        ).run(id, hashPassword(configured), now, now, now);
-        adminRow = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
-      }
-      const session = createSession(adminRow.id);
+
+      const session = createSession("admin-key", "admin");
       return {
         ok: true,
         status: 200,
         message: "Administrator key verified.",
-        user: toPublicUser(adminRow),
+        user: virtualAdminKeyUser(),
         token: session.token,
       };
     }
@@ -422,14 +569,14 @@ export function createAuthDb({
     if (userRow.role !== "admin") {
       return { ok: false, status: 403, message: "Administrator privileges required." };
     }
-    if (!userRow.active) {
+    if (!userRow.active || userRow.status === "suspended") {
       return { ok: false, status: 403, message: "Administrator account is suspended." };
     }
 
     const now = new Date().toISOString();
     db.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").run(now, now, userRow.id);
     const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(userRow.id);
-    const session = createSession(userRow.id);
+    const session = createSession(userRow.id, "admin");
 
     return {
       ok: true,
@@ -465,17 +612,17 @@ export function createAuthDb({
     const id = crypto.randomUUID();
     const passwordHash = hashPassword(password);
     db.prepare(
-      `INSERT INTO users (id, name, email, role, active, password_hash, created_at, updated_at, last_login_at)
-       VALUES (?, ?, ?, 'user', 1, ?, ?, ?, ?)`
+      `INSERT INTO users (id, name, email, role, active, status, max_devices, password_hash, created_at, updated_at, last_login_at)
+       VALUES (?, ?, ?, 'user', 1, 'active', 5, ?, ?, ?, ?)`
     ).run(id, cleanName, cleanEmail, passwordHash, now, now, now);
 
     const created = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
-    const session = createSession(id);
+    const session = createSession(id, "user");
     return {
       ok: true,
       status: 201,
       message: `Account created for ${created.email}.`,
-      user: toPublicUser(created),
+      user: toPublicUser(created, 0),
       token: session.token,
     };
   }
@@ -483,21 +630,26 @@ export function createAuthDb({
   function verifySession(token) {
     if (!token || typeof token !== "string") return null;
     const tokenHash = sha256Hex(token);
-    const row = db
-      .prepare(
-        `SELECT s.token_hash, s.expires_at, u.*
-         FROM sessions s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ?`
-      )
+    const session = db
+      .prepare("SELECT token_hash, user_id, role, created_at, expires_at FROM sessions WHERE token_hash = ? LIMIT 1")
       .get(tokenHash);
 
-    if (!row) return null;
-    if (row.expires_at <= new Date().toISOString() || !row.active) {
+    if (!session) return null;
+    if (session.expires_at <= new Date().toISOString()) {
       db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
       return null;
     }
-    return toPublicUser(row);
+
+    if (session.user_id === "admin-key" && session.role === "admin") {
+      return virtualAdminKeyUser(session.created_at);
+    }
+
+    const userRow = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(session.user_id);
+    if (!userRow || !userRow.active || userRow.status === "suspended") {
+      db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash);
+      return null;
+    }
+    return toPublicUser(userRow);
   }
 
   function revokeSession(token) {
@@ -506,6 +658,9 @@ export function createAuthDb({
   }
 
   function changeOwnPassword(userId, { currentPassword, newPassword }) {
+    if (!userId || userId === "admin-key") {
+      return { ok: false, status: 400, message: "Profile updates require a user account." };
+    }
     const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
     if (!userRow) return { ok: false, status: 404, message: "Account not found." };
     if (!verifyPassword(currentPassword || "", userRow.password_hash)) {
@@ -524,6 +679,9 @@ export function createAuthDb({
   }
 
   function updateProfile(userId, { name, currentPassword, newPassword }) {
+    if (!userId || userId === "admin-key") {
+      return { ok: false, status: 400, message: "Profile updates require a user account." };
+    }
     const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
     if (!userRow) return { ok: false, status: 404, message: "Account not found." };
 
@@ -556,13 +714,13 @@ export function createAuthDb({
   }
 
   function listUsers() {
-    const rows = db
-      .prepare("SELECT * FROM users ORDER BY created_at DESC")
-      .all();
-    return rows.map(toPublicUser);
+    const rows = db.prepare("SELECT * FROM users ORDER BY created_at DESC").all();
+    const counts = db.prepare("SELECT user_id, COUNT(*) AS cnt FROM devices GROUP BY user_id").all();
+    const countMap = new Map(counts.map((c) => [c.user_id, Number(c.cnt || 0)]));
+    return rows.map((u) => toPublicUser(u, countMap.get(u.id) ?? 0));
   }
 
-  function adminCreateUser({ name, email, password, role }) {
+  function adminCreateUser({ name, email, password, role = "user", max_devices = 5 }) {
     const nameErr = validateName(name);
     if (nameErr) return { ok: false, status: 400, message: nameErr };
     const emailErr = validateEmail(email);
@@ -573,6 +731,11 @@ export function createAuthDb({
       return { ok: false, status: 400, message: "Role must be admin or user." };
     }
 
+    const quota =
+      typeof max_devices === "number" && Number.isFinite(max_devices)
+        ? Math.min(Math.max(Math.floor(max_devices), 0), 500)
+        : 5;
+
     const cleanEmail = normalizeEmail(email);
     const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(cleanEmail);
     if (existing) {
@@ -582,37 +745,54 @@ export function createAuthDb({
     const now = new Date().toISOString();
     const id = crypto.randomUUID();
     db.prepare(
-      `INSERT INTO users (id, name, email, role, active, password_hash, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, ?, ?, ?)`
-    ).run(id, String(name).trim(), cleanEmail, role, hashPassword(password), now, now);
+      `INSERT INTO users (id, name, email, role, active, status, max_devices, password_hash, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, 'active', ?, ?, ?, ?)`
+    ).run(id, String(name).trim(), cleanEmail, role, quota, hashPassword(password), now, now);
 
     const created = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
     return {
       ok: true,
       status: 201,
       message: `User ${created.email} created.`,
-      user: toPublicUser(created),
+      user: toPublicUser(created, 0),
     };
   }
 
-  function adminUpdateUser(actor, targetId, patch) {
+  function adminUpdateUser(actor, targetId, patch = {}) {
     const target = db.prepare("SELECT * FROM users WHERE id = ?").get(targetId);
     if (!target) return { ok: false, status: 404, message: "User not found." };
 
     const nextRole = patch.role !== undefined ? patch.role : target.role;
-    const nextActive = patch.active !== undefined ? Boolean(patch.active) : Boolean(target.active);
+    let nextActive = Boolean(target.active) && target.status !== "suspended";
+    if (patch.status === "active" || patch.status === "suspended") {
+      nextActive = patch.status === "active";
+    } else if (patch.active !== undefined) {
+      nextActive = Boolean(patch.active);
+    }
+    const nextStatus = nextActive ? "active" : "suspended";
 
     if (nextRole !== "admin" && nextRole !== "user") {
       return { ok: false, status: 400, message: "Role must be admin or user." };
     }
 
-    const isSelf = actor.id === target.id;
+    let nextMaxDevices = Number(target.max_devices ?? 5);
+    if (patch.max_devices !== undefined) {
+      const parsed = Number(patch.max_devices);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 500) {
+        return { ok: false, status: 400, message: "max_devices must be between 0 and 500." };
+      }
+      nextMaxDevices = Math.floor(parsed);
+    }
+
+    const actorId = actor?.id || "";
+    const isSelf = actorId === target.id;
     if (isSelf && (!nextActive || nextRole !== "admin")) {
       return { ok: false, status: 400, message: "You cannot disable or demote your own active admin account." };
     }
 
     const activeAdmins = countActiveAdmins();
-    const losingActiveAdmin = target.role === "admin" && Boolean(target.active) && (!nextActive || nextRole !== "admin");
+    const targetIsActiveAdmin = target.role === "admin" && Boolean(target.active) && target.status !== "suspended";
+    const losingActiveAdmin = targetIsActiveAdmin && (!nextActive || nextRole !== "admin");
     if (losingActiveAdmin && activeAdmins <= 1) {
       return { ok: false, status: 400, message: "At least one active admin account must remain." };
     }
@@ -622,15 +802,12 @@ export function createAuthDb({
       const pwErr = validatePassword(patch.password, 8);
       if (pwErr) return { ok: false, status: 400, message: pwErr };
       db.prepare(
-        "UPDATE users SET role = ?, active = ?, password_hash = ?, updated_at = ? WHERE id = ?"
-      ).run(nextRole, nextActive ? 1 : 0, hashPassword(patch.password), now, targetId);
+        "UPDATE users SET role = ?, active = ?, status = ?, max_devices = ?, password_hash = ?, updated_at = ? WHERE id = ?"
+      ).run(nextRole, nextActive ? 1 : 0, nextStatus, nextMaxDevices, hashPassword(patch.password), now, targetId);
     } else {
-      db.prepare("UPDATE users SET role = ?, active = ?, updated_at = ? WHERE id = ?").run(
-        nextRole,
-        nextActive ? 1 : 0,
-        now,
-        targetId
-      );
+      db.prepare(
+        "UPDATE users SET role = ?, active = ?, status = ?, max_devices = ?, updated_at = ? WHERE id = ?"
+      ).run(nextRole, nextActive ? 1 : 0, nextStatus, nextMaxDevices, now, targetId);
     }
 
     if (!nextActive) {
@@ -649,15 +826,462 @@ export function createAuthDb({
   function adminDeleteUser(actor, targetId) {
     const target = db.prepare("SELECT * FROM users WHERE id = ?").get(targetId);
     if (!target) return { ok: false, status: 404, message: "User not found." };
-    if (actor.id === target.id) {
+    if (actor?.id === target.id) {
       return { ok: false, status: 400, message: "You cannot delete your own active admin account." };
     }
-    if (target.role === "admin" && Boolean(target.active) && countActiveAdmins() <= 1) {
+    if (target.role === "admin" && Boolean(target.active) && target.status !== "suspended" && countActiveAdmins() <= 1) {
       return { ok: false, status: 400, message: "At least one active admin account must remain." };
     }
 
-    db.prepare("DELETE FROM users WHERE id = ?").run(targetId);
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(targetId);
+      db.prepare("DELETE FROM devices WHERE user_id = ?").run(targetId);
+      db.prepare("DELETE FROM users WHERE id = ?").run(targetId);
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      return { ok: false, status: 500, message: err?.message || "Failed to delete user." };
+    }
     return { ok: true, status: 200, message: `Deleted ${target.email}.` };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Devices, Logs, Settings, MCP & WS Store Methods (AxonHubDO parity)
+  // ---------------------------------------------------------------------------
+
+  function findDevice(deviceId) {
+    return db.prepare("SELECT * FROM devices WHERE id = ? LIMIT 1").get(deviceId) || null;
+  }
+
+  function verifyDeviceCredentials(deviceId, token) {
+    if (!deviceId || !token) {
+      return { ok: false, status: 401, message: "Device ID and device token are required." };
+    }
+    const row = findDevice(deviceId);
+    if (!row) {
+      return { ok: false, status: 401, message: `Unknown device '${deviceId}'.` };
+    }
+    if (!safeEqualText(sha256Hex(token), row.token_hash)) {
+      return { ok: false, status: 401, message: `Invalid token for device '${deviceId}'.` };
+    }
+    const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(row.user_id);
+    if (owner && (!owner.active || owner.status === "suspended")) {
+      return { ok: false, status: 403, message: "Device owner account is suspended." };
+    }
+    return {
+      ok: true,
+      message: "Token valid.",
+      userId: row.user_id,
+      paused: row.paused === 1,
+    };
+  }
+
+  function verifyMcpAccess(deviceId, token) {
+    const check = verifyDeviceCredentials(deviceId, token);
+    if (!check.ok) return check;
+    if (check.paused) {
+      return { ok: false, status: 423, message: `Device '${deviceId}' is paused.` };
+    }
+    return check;
+  }
+
+  function markDeviceAuthenticated(deviceId, { name = null, osInfo = null } = {}) {
+    const now = new Date().toISOString();
+    const row = findDevice(deviceId);
+    if (!row) return;
+    const nextStatus = row.paused === 1 ? "paused" : "online";
+    db.prepare(
+      `UPDATE devices
+       SET status = ?,
+           name = COALESCE(?, name),
+           os_info = COALESCE(?, os_info),
+           last_seen = ?
+       WHERE id = ?`
+    ).run(nextStatus, name, osInfo, now, deviceId);
+  }
+
+  function markDeviceDisconnected(deviceId) {
+    const row = findDevice(deviceId);
+    if (row && row.paused !== 1) {
+      db.prepare("UPDATE devices SET status = 'offline' WHERE id = ?").run(deviceId);
+    }
+  }
+
+  function recordDeviceHeartbeat(deviceId, msg = {}) {
+    const row = findDevice(deviceId);
+    if (!row) return;
+    const now = new Date().toISOString();
+    const rawState = String(msg.agent_state || msg.state || "online").toLowerCase();
+    const normalizedState =
+      row.paused === 1 ? "paused" : rawState === "degraded" ? "degraded" : "online";
+
+    const cpu = typeof msg.cpu_percent === "number" ? msg.cpu_percent : null;
+    const ram =
+      typeof msg.ram_percent === "number"
+        ? msg.ram_percent
+        : typeof msg.mem_percent === "number"
+          ? msg.mem_percent
+          : null;
+    const ramUsed = typeof msg.ram_used_mb === "number" ? msg.ram_used_mb : null;
+    const ramTotal = typeof msg.ram_total_mb === "number" ? msg.ram_total_mb : null;
+
+    db.prepare(
+      `UPDATE devices
+       SET status = ?,
+           cpu_percent = COALESCE(?, cpu_percent),
+           ram_percent = COALESCE(?, ram_percent),
+           ram_used_mb = COALESCE(?, ram_used_mb),
+           ram_total_mb = COALESCE(?, ram_total_mb),
+           last_seen = ?
+       WHERE id = ?`
+    ).run(normalizedState, cpu, ram, ramUsed, ramTotal, now, deviceId);
+  }
+
+  function listUserDevices(userId, hasLiveSocketFn = () => false) {
+    const rows = db
+      .prepare("SELECT * FROM devices WHERE user_id = ? ORDER BY COALESCE(last_seen, created_at) DESC")
+      .all(userId);
+    return rows.map((row) => toPublicDevice(row, hasLiveSocketFn(row.id)));
+  }
+
+  function registerUserDevice({ userId, id, name }) {
+    const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(userId);
+    const maxDevices = owner ? Number(owner.max_devices ?? 5) : 100;
+
+    const countRow = db
+      .prepare("SELECT COUNT(*) AS cnt FROM devices WHERE user_id = ?")
+      .get(userId);
+    const existingCount = Number(countRow?.cnt || 0);
+    if (existingCount >= maxDevices) {
+      return {
+        ok: false,
+        status: 403,
+        body: { ok: false, message: `Device quota exceeded (max ${maxDevices} devices).` },
+      };
+    }
+
+    const devId = (id || `pc-${crypto.randomBytes(4).toString("hex")}`).trim();
+    if (!/^[a-zA-Z0-9._-]{2,64}$/.test(devId)) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          ok: false,
+          message: "Device ID must be 2–64 characters using letters, numbers, '.', '_' or '-'.",
+        },
+      };
+    }
+
+    if (findDevice(devId)) {
+      return {
+        ok: false,
+        status: 409,
+        body: { ok: false, message: `Device '${devId}' already exists.` },
+      };
+    }
+
+    const token = `axd_${crypto.randomBytes(24).toString("hex")}`;
+    const tokenHash = sha256Hex(token);
+    const now = new Date().toISOString();
+    const devName = (name || devId).trim();
+
+    db.prepare(
+      `INSERT INTO devices (id, user_id, name, token_hash, status, paused, created_at)
+       VALUES (?, ?, ?, ?, 'offline', 0, ?)`
+    ).run(devId, userId, devName, tokenHash, now);
+
+    const created = findDevice(devId);
+    return {
+      ok: true,
+      status: 201,
+      body: {
+        ok: true,
+        message: `Device '${devId}' registered.`,
+        device: toPublicDevice(created, false),
+        token,
+      },
+    };
+  }
+
+  function getUserDevice(userId, deviceId, hasLiveSocketFn = () => false) {
+    const row = findDevice(deviceId);
+    if (!row || row.user_id !== userId) {
+      return { ok: false, status: 404, body: { ok: false, message: `Device '${deviceId}' not found.` } };
+    }
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message: `Device '${deviceId}' loaded.`,
+        device: toPublicDevice(row, hasLiveSocketFn(row.id)),
+      },
+    };
+  }
+
+  function rotateDeviceToken(userId, deviceId) {
+    const row = findDevice(deviceId);
+    if (!row || row.user_id !== userId) {
+      return { ok: false, status: 404, body: { ok: false, message: `Device '${deviceId}' not found.` } };
+    }
+    const token = `axd_${crypto.randomBytes(24).toString("hex")}`;
+    db.prepare("UPDATE devices SET token_hash = ? WHERE id = ? AND user_id = ?").run(
+      sha256Hex(token),
+      deviceId,
+      userId
+    );
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message: `Rotated token for '${deviceId}'.`,
+        deviceId,
+        token,
+      },
+    };
+  }
+
+  function toggleUserDevicePause(userId, deviceId, paused, hasLiveSocket = false) {
+    const row = findDevice(deviceId);
+    if (!row || row.user_id !== userId) {
+      return { ok: false, status: 404, body: { ok: false, message: `Device '${deviceId}' not found.` } };
+    }
+    const nextPaused = typeof paused === "boolean" ? paused : row.paused !== 1;
+    const nextStatus = nextPaused ? "paused" : hasLiveSocket ? "online" : "offline";
+    db.prepare("UPDATE devices SET paused = ?, status = ? WHERE id = ? AND user_id = ?").run(
+      nextPaused ? 1 : 0,
+      nextStatus,
+      deviceId,
+      userId
+    );
+    const updated = findDevice(deviceId);
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message: nextPaused ? `Device '${deviceId}' paused.` : `Device '${deviceId}' resumed.`,
+        device: toPublicDevice(updated, hasLiveSocket),
+      },
+    };
+  }
+
+  function deleteUserDevice(userId, deviceId) {
+    const row = findDevice(deviceId);
+    if (!row || row.user_id !== userId) {
+      return { ok: false, status: 404, body: { ok: false, message: `Device '${deviceId}' not found.` } };
+    }
+    db.prepare("DELETE FROM devices WHERE id = ? AND user_id = ?").run(deviceId, userId);
+    return {
+      ok: true,
+      status: 200,
+      body: { ok: true, message: `Device '${deviceId}' removed.` },
+    };
+  }
+
+  function writeLog(
+    userId,
+    deviceId,
+    toolName,
+    summary,
+    status,
+    durationMs,
+    errorMessage = null,
+    output = null
+  ) {
+    const safeOutput = typeof output === "string" ? output.slice(0, 32768) : null;
+    db.prepare(
+      `INSERT INTO command_logs (user_id, device_id, tool_name, summary, status, duration_ms, error_message, output, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      userId,
+      deviceId,
+      toolName,
+      summary,
+      status,
+      durationMs,
+      errorMessage,
+      safeOutput,
+      new Date().toISOString()
+    );
+  }
+
+  function parseLimit(raw, fallback = 100) {
+    const num = Number(raw || fallback);
+    return Number.isFinite(num) ? Math.min(Math.max(Math.floor(num), 1), 500) : fallback;
+  }
+
+  function listUserLogs(userId, deviceId = "", limitRaw = 100) {
+    const limit = parseLimit(limitRaw, 100);
+    const rows = deviceId
+      ? db
+          .prepare("SELECT * FROM command_logs WHERE user_id = ? AND device_id = ? ORDER BY id DESC LIMIT ?")
+          .all(userId, deviceId, limit)
+      : db
+          .prepare("SELECT * FROM command_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?")
+          .all(userId, limit);
+
+    return {
+      ok: true,
+      message: `${rows.length} log entry(ies) loaded.`,
+      logs: rows.map((r) => ({
+        id: r.id,
+        time: r.created_at,
+        created_at: r.created_at,
+        deviceId: r.device_id,
+        device_id: r.device_id,
+        tool: r.tool_name,
+        tool_name: r.tool_name,
+        command: r.summary || r.tool_name,
+        summary: r.summary,
+        status: r.status,
+        ok: r.status === "ok",
+        duration_ms: r.duration_ms,
+        message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
+        output: r.output || r.error_message || "",
+      })),
+    };
+  }
+
+  function listAdminStats(hasLiveSocketFn = () => false) {
+    const totalUsers = Number(db.prepare("SELECT COUNT(*) AS cnt FROM users").get()?.cnt || 0);
+    const devices = db.prepare("SELECT * FROM devices").all();
+    let activeAgents = 0;
+    for (const d of devices) {
+      if (d.paused !== 1 && hasLiveSocketFn(d.id)) {
+        const ageMs = d.last_seen ? Date.now() - Date.parse(d.last_seen) : 0;
+        if (Number.isNaN(ageMs) || ageMs <= HEARTBEAT_STALE_MS) {
+          activeAgents += 1;
+        }
+      }
+    }
+    const totalCalls = Number(db.prepare("SELECT COUNT(*) AS cnt FROM command_logs").get()?.cnt || 0);
+    return {
+      ok: true,
+      stats: {
+        total_users: totalUsers,
+        active_agents: activeAgents,
+        total_devices: devices.length,
+        total_calls: totalCalls,
+        system_health: "healthy",
+      },
+    };
+  }
+
+  function listAdminDevices(hasLiveSocketFn = () => false) {
+    const rows = db
+      .prepare(
+        `SELECT d.*, u.email AS owner_email
+         FROM devices d
+         LEFT JOIN users u ON u.id = d.user_id
+         ORDER BY COALESCE(d.last_seen, d.created_at) DESC`
+      )
+      .all();
+    const devices = rows.map((row) => toPublicDevice(row, hasLiveSocketFn(row.id), row.owner_email));
+    return {
+      ok: true,
+      message: `${devices.length} fleet device(s) loaded.`,
+      devices,
+    };
+  }
+
+  function adminKillDevice(deviceId, paused) {
+    const row = findDevice(deviceId);
+    if (!row) {
+      return { ok: false, status: 404, body: { ok: false, message: `Device '${deviceId}' not found.` } };
+    }
+    const nextPaused = typeof paused === "boolean" ? paused : true;
+    db.prepare("UPDATE devices SET paused = ?, status = ? WHERE id = ?").run(
+      nextPaused ? 1 : 0,
+      nextPaused ? "paused" : "offline",
+      deviceId
+    );
+    writeLog(
+      row.user_id,
+      deviceId,
+      "admin.kill",
+      nextPaused ? "Emergency pause + force disconnect" : "Admin resumed device",
+      "ok",
+      0,
+      null,
+      nextPaused ? "Emergency pause + force disconnect" : "Admin resumed device"
+    );
+    const updated = findDevice(deviceId);
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message: nextPaused
+          ? `Emergency kill executed on '${deviceId}'.`
+          : `Device '${deviceId}' resumed by admin.`,
+        device: toPublicDevice(updated, false),
+      },
+    };
+  }
+
+  function listAdminLogs(limitRaw = 150) {
+    const limit = parseLimit(limitRaw, 150);
+    const rows = db
+      .prepare(
+        `SELECT l.*, u.email AS owner_email
+         FROM command_logs l
+         LEFT JOIN users u ON u.id = l.user_id
+         ORDER BY l.id DESC LIMIT ?`
+      )
+      .all(limit);
+    return {
+      ok: true,
+      message: `${rows.length} audit log(s) loaded.`,
+      logs: rows.map((r) => ({
+        id: r.id,
+        time: r.created_at,
+        created_at: r.created_at,
+        user_id: r.user_id,
+        owner_email: r.owner_email || r.user_id,
+        deviceId: r.device_id,
+        device_id: r.device_id,
+        tool: r.tool_name,
+        tool_name: r.tool_name,
+        command: r.summary || r.tool_name,
+        summary: r.summary,
+        status: r.status,
+        ok: r.status === "ok",
+        duration_ms: r.duration_ms,
+        message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
+        output: r.output || r.error_message || "",
+      })),
+    };
+  }
+
+  function updateAdminSettings(body = {}) {
+    if (body.registration_enabled !== undefined) {
+      setSetting(
+        "registration_enabled",
+        body.registration_enabled === false || body.registration_enabled === "false" ? "false" : "true"
+      );
+    }
+    if (body.default_max_ram !== undefined) {
+      const n = Math.min(Math.max(Number(body.default_max_ram) || 85, 50), 99);
+      setSetting("default_max_ram", String(n));
+    }
+    if (body.default_max_cpu !== undefined) {
+      const n = Math.min(Math.max(Number(body.default_max_cpu) || 90, 50), 99);
+      setSetting("default_max_cpu", String(n));
+    }
+    if (body.default_timeout_sec !== undefined) {
+      const n = Math.min(Math.max(Number(body.default_timeout_sec) || 15, 5), 30);
+      setSetting("default_timeout_sec", String(n));
+    }
+    return {
+      ok: true,
+      message: "Global guardrail settings updated.",
+      settings: readSettings(),
+    };
   }
 
   function close() {
@@ -681,6 +1305,26 @@ export function createAuthDb({
     adminCreateUser,
     adminUpdateUser,
     adminDeleteUser,
+    readSettings,
+    updateAdminSettings,
+    findDevice,
+    verifyDeviceCredentials,
+    verifyMcpAccess,
+    markDeviceAuthenticated,
+    markDeviceDisconnected,
+    recordDeviceHeartbeat,
+    listUserDevices,
+    registerUserDevice,
+    getUserDevice,
+    rotateDeviceToken,
+    toggleUserDevicePause,
+    deleteUserDevice,
+    writeLog,
+    listUserLogs,
+    listAdminStats,
+    listAdminDevices,
+    adminKillDevice,
+    listAdminLogs,
     close,
   };
 }

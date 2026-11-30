@@ -1,26 +1,38 @@
 """
-AxonDesk Desktop Agent — lightweight Windows WSS client.
+AxonDesk Desktop Agent — lightweight Windows WSS client (agent/agent.py).
 
-Responsibilities (project/ARCHITECTURE.md):
-  - Connect outbound to the hub over WSS (survives NAT, no inbound ports).
-  - Execute whitelisted commands at BELOW_NORMAL priority.
-  - Enforce RAM/CPU circuit breaker before any execution.
-  - Report EXACT result messages back to the hub; never mask errors.
+Responsibilities (project/ARCHITECTURE.md & hub/do-worker/src/index.ts):
+  - Resolve config.json next to executable/script; generate template if missing.
+  - Connect outbound to hub_ws_url with ?device_id=...&token=... and send auth frame.
+  - Stream 10s heartbeats with live CPU/RAM telemetry & agent_state.
+  - Route tool_request, file_chunk, and control frames without blocking heartbeats.
+  - Auto-reconnect with exponential backoff (1s -> 2s -> 4s -> 8s -> max 30s).
 """
 
-import base64
+from __future__ import annotations
+
+import asyncio
 import json
 import logging
-import os
+import platform
 import socket
-import subprocess
 import sys
-import threading
-import time
 from pathlib import Path
+from typing import Awaitable, Callable
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-import psutil
-import websockets
+AGENT_DIR = Path(__file__).resolve().parent
+if str(AGENT_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENT_DIR))
+
+from guardrails import HardwareGuardrails, sample_system_resources
+from tools import ToolExecutor
+from tray import AgentTray
+
+try:
+    import websockets  # type: ignore
+except ImportError:  # pragma: no cover - allows unit testing without websockets installed
+    websockets = None  # type: ignore
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,199 +40,336 @@ logging.basicConfig(
 )
 log = logging.getLogger("axondesk-agent")
 
-CONFIG_PATH = Path(__file__).with_name("config.json")
+AGENT_VERSION = "1.0.0"
+HEARTBEAT_INTERVAL_SEC = 10
+BACKOFF_INITIAL_SEC = 1
+BACKOFF_MAX_SEC = 30
+PAUSED_ERROR = "AgentPaused: Remote execution is paused from AxonDesk Hub."
 
-# ARCHITECTURE.md §5 guardrail constants
-HEARTBEAT_INTERVAL_S = 10
-CMD_TIMEOUT_DEFAULT_S = 15
-CMD_TIMEOUT_MAX_S = 30
-MAX_OUTPUT_BYTES = 32 * 1024          # 32 KB stdout/stderr cap
-MAX_READ_BYTES = 100 * 1024           # 100 KB file-read cap
-MAX_READ_LINES = 500
-MAX_CONCURRENT = 1                    # single-task semaphore
-
-DEFAULT_CONFIG = {
-    "hub_ws_url": "wss://localhost:8787/ws/agent",
+DEFAULT_CONFIG: dict = {
+    "hub_ws_url": "wss://pc.sotflo.com/ws/agent",
     "device_id": socket.gethostname(),
-    "device_token": "",
-    "max_ram_percent": 85.0,
-    "max_cpu_percent": 90.0,
-    "cmd_timeout_sec": CMD_TIMEOUT_DEFAULT_S,
+    "device_token": "change-me",
+    "max_ram_percent": 85,
+    "max_cpu_percent": 90,
+    "cmd_timeout_sec": 15,
+    "allowed_directories": [],
 }
 
-STATE_ONLINE = "ONLINE"
-STATE_DEGRADED = "DEGRADED"
+
+def resolve_app_dir() -> Path:
+    """Resolve directory containing AxonDesk.exe (frozen/Nuitka) or agent.py."""
+    if getattr(sys, "frozen", False) or "__compiled__" in globals():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
 
 
-def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
-        try:
-            cfg.update(json.loads(CONFIG_PATH.read_text()))
-        except Exception as exc:  # noqa: BLE001
-            log.error("Failed to parse config.json: %s", exc)
-    return cfg
+def load_or_init_config(base_dir: Path | None = None) -> tuple[dict, Path, bool]:
+    """
+    Load config.json from base_dir. If missing, create a template from
+    config.example.json (or DEFAULT_CONFIG) and return (cfg, config_path, created).
+    """
+    target_dir = base_dir or resolve_app_dir()
+    config_path = target_dir / "config.json"
+    example_path = target_dir / "config.example.json"
+    created = False
 
-
-class CircuitBreaker:
-    """RAM/CPU circuit breaker per ARCHITECTURE.md §4."""
-
-    def __init__(self, cfg: dict):
-        self.cpu_max = cfg["max_cpu_percent"]
-        self.mem_max = cfg["max_ram_percent"]
-        self.sustain_s = 10.0
-        self.recover_s = 30.0
-        self.sample_s = 2.0
-        self.state = STATE_ONLINE
-        self._over_since: float | None = None
-        self._under_since: float | None = None
-        self._stop = threading.Event()
-        threading.Thread(target=self._loop, daemon=True).start()
-
-    def _sample(self):
-        return psutil.cpu_percent(interval=None), psutil.virtual_memory().percent
-
-    def _loop(self):
-        psutil.cpu_percent(interval=None)  # prime
-        while not self._stop.wait(self.sample_s):
-            cpu, mem = self._sample()
-            over = cpu > self.cpu_max or mem > self.mem_max
-            now = time.monotonic()
-            if over:
-                self._under_since = None
-                if self._over_since is None:
-                    self._over_since = now
-                elif now - self._over_since >= self.sustain_s and self.state != STATE_DEGRADED:
-                    self.state = STATE_DEGRADED
-                    log.warning("Circuit breaker OPEN: cpu=%.1f%% mem=%.1f%%", cpu, mem)
-            else:
-                self._over_since = None
-                if self.state == STATE_DEGRADED:
-                    if self._under_since is None:
-                        self._under_since = now
-                    elif now - self._under_since >= self.recover_s:
-                        self.state = STATE_ONLINE
-                        self._under_since = None
-                        log.info("Circuit breaker CLOSED: resources recovered")
-
-    def allow(self) -> tuple[bool, str]:
-        if self.state == STATE_DEGRADED:
-            return False, "Agent busy: resource threshold exceeded"
-        return True, ""
-
-    def telemetry(self) -> dict:
-        cpu, mem = self._sample()
-        return {"state": self.state, "cpu_percent": round(cpu, 1), "mem_percent": round(mem, 1)}
-
-
-def run_shell(command: str, timeout_s: int, max_bytes: int) -> dict:
-    """Low-priority shell exec; returns exact stdout/stderr/rc."""
-    creationflags = 0
-    if sys.platform == "win32":
-        creationflags = subprocess.BELOW_NORMAL_PRIORITY_CLASS
-    try:
-        proc = subprocess.run(
-            command,
-            shell=True,
-            capture_output=True,
-            timeout=timeout_s,
-            creationflags=creationflags,
+    if not config_path.exists():
+        template = dict(DEFAULT_CONFIG)
+        if example_path.exists():
+            try:
+                loaded_ex = json.loads(example_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_ex, dict):
+                    template.update(loaded_ex)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Could not read %s: %s", example_path, exc)
+        config_path.write_text(json.dumps(template, indent=2) + "\n", encoding="utf-8")
+        created = True
+        log.info(
+            "Created template config at %s. Set hub_ws_url, device_id, and device_token, then restart AxonDesk.",
+            config_path,
         )
-        out = proc.stdout[:max_bytes].decode("utf-8", errors="replace")
-        err = proc.stderr[:max_bytes].decode("utf-8", errors="replace")
-        output = out + (("\n" + err) if err else "")
+
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            cfg.update(raw)
+    except Exception as exc:  # noqa: BLE001
+        log.error("Failed to parse %s: %s", config_path, exc)
+
+    return cfg, config_path, created
+
+
+class AxonAgent:
+    """Core asyncio WSS agent with heartbeat, control state, and tool execution."""
+
+    def __init__(self, cfg: dict, config_path: Path | None = None) -> None:
+        self.cfg = cfg
+        self.config_path = config_path or (resolve_app_dir() / "config.json")
+        self.guardrails = HardwareGuardrails(cfg)
+        self.tools = ToolExecutor(cfg, self.guardrails)
+        self.paused = False
+        self.stopping = False
+        self._ws = None
+        self._send_lock: asyncio.Lock | None = None
+        self._active_tasks: set[asyncio.Task] = set()
+        self.tray = AgentTray(
+            config_path=self.config_path,
+            on_toggle_pause=self.toggle_pause,
+            on_quit=self.request_stop,
+        )
+
+    def set_paused(self, paused: bool) -> None:
+        self.paused = bool(paused)
+        self.tray.set_status("paused" if self.paused else "connected")
+        log.info("Agent state changed: %s", "paused" if self.paused else "online")
+
+    def toggle_pause(self) -> bool:
+        self.set_paused(not self.paused)
+        return self.paused
+
+    def request_stop(self) -> None:
+        self.stopping = True
+        if self._ws is not None:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._ws.close())
+            except RuntimeError:
+                pass
+
+    def current_agent_state(self) -> str:
+        if self.paused:
+            return "paused"
+        ok, _, _ = self.guardrails.breaker.check()
+        return "online" if ok else "degraded"
+
+    def build_ws_url(self) -> str:
+        base = str(self.cfg.get("hub_ws_url") or DEFAULT_CONFIG["hub_ws_url"]).strip()
+        parsed = urlparse(base)
+        query = dict(parse_qsl(parsed.query))
+        query["device_id"] = str(self.cfg.get("device_id") or "")
+        query["token"] = str(self.cfg.get("device_token") or "")
+        return urlunparse(parsed._replace(query=urlencode(query)))
+
+    def build_auth_payload(self) -> dict:
         return {
-            "ok": proc.returncode == 0,
-            "message": f"exit code {proc.returncode}",
-            "output": output.strip(),
+            "type": "auth",
+            "device_id": str(self.cfg.get("device_id") or ""),
+            "token": str(self.cfg.get("device_token") or ""),
+            "name": str(self.cfg.get("device_name") or socket.gethostname()),
+            "os_info": f"{platform.system()} {platform.release()}",
+            "agent_version": AGENT_VERSION,
         }
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "message": f"Command timed out after {timeout_s}s."}
-    except Exception as exc:  # noqa: BLE001 — exact error must reach the hub
-        return {"ok": False, "message": f"Execution failed: {exc}"}
 
+    def build_heartbeat_payload(self) -> dict:
+        sample = sample_system_resources()
+        return {
+            "type": "heartbeat",
+            "device_id": str(self.cfg.get("device_id") or ""),
+            "cpu_percent": sample["cpu_percent"],
+            "ram_percent": sample["ram_percent"],
+            "ram_used_mb": sample["ram_used_mb"],
+            "ram_total_mb": sample["ram_total_mb"],
+            "paused": self.paused,
+            "agent_state": self.current_agent_state(),
+        }
 
-def handle_message(msg: dict, cfg: dict, breaker: CircuitBreaker) -> dict | None:
-    mtype = msg.get("type")
-    if mtype == "heartbeat":
-        return {"type": "heartbeat", "deviceId": cfg["device_id"], **breaker.telemetry()}
-    if mtype == "command":
-        allowed, reason = breaker.allow()
-        if not allowed:
-            return {"requestId": msg.get("requestId"), "type": "result",
-                    "ok": False, "message": reason}
-        timeout = min(int(msg.get("timeout_sec") or cfg["cmd_timeout_sec"]), CMD_TIMEOUT_MAX_S)
-        res = run_shell(msg.get("command", ""), timeout, MAX_OUTPUT_BYTES)
-        return {"requestId": msg.get("requestId"), "type": "result", **res}
-    if mtype == "file.push":
-        allowed, reason = breaker.allow()
-        if not allowed:
-            return {"requestId": msg.get("requestId"), "type": "result",
-                    "ok": False, "message": reason}
+    async def handle_incoming(
+        self,
+        msg: dict,
+        send_fn: Callable[[dict], Awaitable[None]],
+    ) -> None:
+        mtype = str(msg.get("type") or "")
+
+        if mtype == "auth_ok":
+            if "paused" in msg:
+                self.set_paused(bool(msg["paused"]))
+            else:
+                self.tray.set_status("paused" if self.paused else "connected")
+            if isinstance(msg.get("guardrails"), dict):
+                gr = msg["guardrails"]
+                self.guardrails.update_limits(
+                    max_ram_percent=gr.get("max_ram_percent"),
+                    max_cpu_percent=gr.get("max_cpu_percent"),
+                    default_timeout_sec=gr.get("default_timeout_sec"),
+                )
+            log.info("Authenticated as device '%s'", msg.get("device_id") or self.cfg.get("device_id"))
+            return
+
+        if mtype == "auth_failed":
+            log.error("Hub rejected authentication: %s", msg.get("message") or "Unknown error")
+            if self._ws is not None:
+                await self._ws.close()
+            return
+
+        if mtype == "control":
+            action = str(msg.get("action") or "").lower()
+            if action == "pause":
+                self.set_paused(True)
+            elif action == "resume":
+                self.set_paused(False)
+            elif action in ("disconnect", "kill"):
+                log.warning("Received '%s' control command from Hub; pausing and reconnecting.", action)
+                self.set_paused(True)
+                if self._ws is not None:
+                    await self._ws.close()
+            elif action in ("shutdown", "terminate"):
+                log.warning("Received '%s' shutdown command from Hub.", action)
+                self.request_stop()
+            elif action == "update_guardrails":
+                payload = msg.get("guardrails") if isinstance(msg.get("guardrails"), dict) else msg
+                updated = self.guardrails.update_limits(
+                    max_ram_percent=payload.get("max_ram_percent"),
+                    max_cpu_percent=payload.get("max_cpu_percent"),
+                    default_timeout_sec=payload.get("default_timeout_sec"),
+                )
+                log.info("Updated guardrails from Hub: %s", updated)
+            return
+
+        if mtype == "tool_request":
+            request_id = str(msg.get("request_id") or msg.get("requestId") or "")
+            if self.paused:
+                await send_fn(
+                    {
+                        "type": "tool_response",
+                        "request_id": request_id,
+                        "ok": False,
+                        "message": PAUSED_ERROR,
+                        "result": None,
+                        "error": PAUSED_ERROR,
+                    }
+                )
+                return
+
+            response = await self.tools.handle_tool_request(
+                msg,
+                agent_state=self.current_agent_state(),
+                paused=self.paused,
+            )
+            await send_fn(response)
+            return
+
+        if mtype == "file_chunk":
+            transfer_id = str(msg.get("transfer_id") or "")
+            seq = int(msg.get("seq") or 0)
+            request_id = str(msg.get("request_id") or f"{transfer_id}:{seq}")
+            if self.paused:
+                await send_fn(
+                    {
+                        "type": "file_chunk_ack",
+                        "request_id": request_id,
+                        "transfer_id": transfer_id,
+                        "seq": seq,
+                        "ok": False,
+                        "message": PAUSED_ERROR,
+                        "result": None,
+                        "error": PAUSED_ERROR,
+                    }
+                )
+                return
+
+            ack = self.tools.handle_file_chunk(msg)
+            await send_fn(ack)
+
+    async def _send_json(self, ws, payload: dict) -> None:
+        if self._send_lock is None:
+            self._send_lock = asyncio.Lock()
+        async with self._send_lock:
+            await ws.send(json.dumps(payload))
+
+    def _spawn_message_task(self, msg: dict, ws) -> None:
+        async def _runner() -> None:
+            try:
+                await self.handle_incoming(msg, lambda payload: self._send_json(ws, payload))
+            except Exception as exc:  # noqa: BLE001
+                log.error("Failed handling frame %s: %s", msg.get("type"), exc)
+
+        task = asyncio.create_task(_runner())
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+
+    async def run(self) -> None:
+        if websockets is None:
+            raise RuntimeError("Missing 'websockets' dependency. Run: pip install -r requirements.txt")
+
+        token = str(self.cfg.get("device_token") or "").strip()
+        if not token or token == "change-me":
+            log.warning(
+                "device_token is not configured in %s. Edit config.json and set valid credentials.",
+                self.config_path,
+            )
+
+        self.tray.start()
+        backoff = BACKOFF_INITIAL_SEC
+        self._send_lock = asyncio.Lock()
+
         try:
-            remote = Path(msg.get("remotePath") or msg.get("name", "incoming.bin"))
-            remote.parent.mkdir(parents=True, exist_ok=True)
-            remote.write_bytes(base64.b64decode(msg.get("data", "")))
-            return {"requestId": msg.get("requestId"), "type": "result",
-                    "ok": True, "message": f"Written {remote} ({remote.stat().st_size} bytes)."}
-        except Exception as exc:  # noqa: BLE001
-            return {"requestId": msg.get("requestId"), "type": "result",
-                    "ok": False, "message": f"File write failed: {exc}"}
-    return None
-
-
-async def run(cfg: dict) -> None:
-    breaker = CircuitBreaker(cfg)
-    url = f"{cfg['hub_ws_url']}?device_id={cfg['device_id']}&token={cfg['device_token']}"
-    backoff = 1
-    while True:
-        try:
-            log.info("Connecting to %s", cfg["hub_url"])
-            async with websockets.connect(url, ping_interval=20) as ws:
-                import asyncio
-
-                backoff = 1
-                log.info("Connected as %s", cfg["device_id"])
-
-                async def heartbeat_loop() -> None:
-                    while True:
-                        await ws.send(json.dumps(
-                            handle_message({"type": "heartbeat"}, cfg, breaker)
-                        ))
-                        await asyncio.sleep(HEARTBEAT_INTERVAL_S)
-
-                hb_task = asyncio.create_task(heartbeat_loop())
+            while not self.stopping:
+                ws_url = self.build_ws_url()
+                self.tray.set_status("paused" if self.paused else "reconnecting")
                 try:
-                    async for raw in ws:
+                    log.info("Connecting to %s", self.cfg.get("hub_ws_url"))
+                    async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+                        self._ws = ws
+                        backoff = BACKOFF_INITIAL_SEC
+                        await self._send_json(ws, self.build_auth_payload())
+                        self.tray.set_status("paused" if self.paused else "connected")
+
+                        async def heartbeat_loop() -> None:
+                            try:
+                                while not self.stopping:
+                                    await asyncio.sleep(HEARTBEAT_INTERVAL_SEC)
+                                    await self._send_json(ws, self.build_heartbeat_payload())
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:  # noqa: BLE001
+                                log.warning("Heartbeat loop failed (%s); closing WebSocket to reconnect.", exc)
+                                try:
+                                    await ws.close()
+                                except Exception:
+                                    pass
+
+                        hb_task = asyncio.create_task(heartbeat_loop())
                         try:
-                            msg = json.loads(raw)
-                        except Exception:  # noqa: BLE001
-                            continue
-                        reply = handle_message(msg, cfg, breaker)
-                        if reply:
-                            await ws.send(json.dumps(reply))
-                finally:
-                    hb_task.cancel()
-        except Exception as exc:  # noqa: BLE001 — reconnect forever
-            log.warning("Connection lost: %s — retrying in %ss", exc, backoff)
-            await asyncio_sleep(backoff)
-            backoff = min(backoff * 2, 60)
-
-
-async def asyncio_sleep(seconds: float) -> None:
-    import asyncio
-
-    await asyncio.sleep(seconds)
+                            async for raw in ws:
+                                if self.stopping:
+                                    break
+                                try:
+                                    msg = json.loads(raw)
+                                except Exception:
+                                    continue
+                                if isinstance(msg, dict):
+                                    self._spawn_message_task(msg, ws)
+                        finally:
+                            hb_task.cancel()
+                            try:
+                                await hb_task
+                            except asyncio.CancelledError:
+                                pass
+                            self._ws = None
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if self.stopping:
+                        break
+                    self.tray.set_status("reconnecting")
+                    log.warning("WebSocket disconnected (%s); reconnecting in %ss", exc, backoff)
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, BACKOFF_MAX_SEC)
+        finally:
+            for task in list(self._active_tasks):
+                task.cancel()
+            self.tray.stop()
 
 
 def main() -> None:
-    cfg = load_config()
+    cfg, config_path, _ = load_or_init_config()
+    agent = AxonAgent(cfg, config_path=config_path)
     try:
-        import asyncio
-
-        asyncio.run(run(cfg))
+        asyncio.run(agent.run())
     except KeyboardInterrupt:
-        log.info("Shutting down.")
+        log.info("AxonDesk Agent stopped.")
 
 
 if __name__ == "__main__":

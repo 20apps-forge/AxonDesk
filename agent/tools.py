@@ -1,0 +1,521 @@
+"""
+AxonDesk MCP Tool Handlers & Chunked File Receiver (agent/tools.py).
+
+Implements:
+  - get_system_info
+  - execute_command
+  - read_file
+  - write_file
+  - list_directory
+  - delete_path
+  - file_chunk assembly
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import platform
+import shutil
+import socket
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+_AGENT_DIR = str(Path(__file__).resolve().parent)
+if _AGENT_DIR not in sys.path:
+    sys.path.insert(0, _AGENT_DIR)
+
+from guardrails import (
+    MAX_READ_BYTES,
+    MAX_READ_LINES,
+    HardwareGuardrails,
+    psutil,
+    sample_system_resources,
+)
+
+MAX_DIR_ENTRIES = 100
+DEFAULT_LIST_DEPTH = 2
+MAX_LIST_DEPTH = 5
+
+
+def _default_upload_dir() -> Path:
+    home = Path.home()
+    for candidate in (home / "Desktop", home / "Downloads", home):
+        if candidate.exists() and candidate.is_dir():
+            return candidate
+    return Path.cwd()
+
+
+def resolve_safe_path(
+    raw_path: str,
+    allowed_directories: list[str] | None = None,
+    default_base: Path | None = None,
+) -> Path:
+    """Normalize a target path and enforce optional allowed_directories whitelist."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        raise ValueError("Path is required.")
+
+    candidate = Path(cleaned).expanduser()
+    if not candidate.is_absolute():
+        base = default_base or Path.cwd()
+        candidate = base / candidate
+    resolved = candidate.resolve(strict=False)
+
+    if allowed_directories:
+        allowed_roots = [Path(d).expanduser().resolve(strict=False) for d in allowed_directories if str(d).strip()]
+        if allowed_roots and not any(
+            resolved == root or root in resolved.parents for root in allowed_roots
+        ):
+            raise PermissionError(
+                f"PathAccessDenied: '{resolved}' is outside allowed_directories."
+            )
+    return resolved
+
+
+def is_dangerous_root(target: Path, raw_path: str = "") -> bool:
+    """Prevent deletion of drive roots, filesystem root, user home root, or OS directory."""
+    raw_norm = raw_path.strip().replace("/", "\\")
+    if len(raw_norm) in (2, 3) and raw_norm[1:2] == ":":
+        return True
+
+    resolved = target.resolve(strict=False)
+    if resolved == resolved.parent:
+        return True
+    if resolved == Path.home().resolve(strict=False):
+        return True
+
+    if os.name == "nt":
+        win_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")).resolve(strict=False)
+        if resolved == win_dir:
+            return True
+
+    return False
+
+
+def _is_binary_bytes(sample: bytes) -> bool:
+    if not sample:
+        return False
+    if b"\x00" in sample:
+        return True
+    # Check UTF-8 validity ignoring up to 3 trailing bytes in case sample splits a multi-byte rune
+    for trim in range(0, min(4, len(sample))):
+        chunk = sample[: len(sample) - trim] if trim else sample
+        try:
+            chunk.decode("utf-8", errors="strict")
+            return False
+        except UnicodeDecodeError:
+            continue
+    return True
+
+
+class ToolExecutor:
+    """Routes incoming MCP tool_request and file_chunk messages."""
+
+    def __init__(self, cfg: dict, guardrails: HardwareGuardrails) -> None:
+        self.cfg = cfg
+        self.guardrails = guardrails
+        self.started_at = time.time()
+        self.allowed_directories: list[str] = list(cfg.get("allowed_directories") or [])
+        self._transfers: dict[str, dict[str, Any]] = {}
+
+    def _evict_stale_transfers(
+        self,
+        now: float | None = None,
+        ttl_sec: float = 120.0,
+        max_entries: int = 32,
+    ) -> None:
+        current = time.monotonic() if now is None else now
+        stale_ids = [
+            tid
+            for tid, state in self._transfers.items()
+            if (current - float(state.get("updated_at", 0.0))) > ttl_sec
+        ]
+        for tid in stale_ids:
+            self._transfers.pop(tid, None)
+
+        if len(self._transfers) > max_entries:
+            overflow = len(self._transfers) - max_entries
+            oldest = sorted(
+                self._transfers.items(),
+                key=lambda item: float(item[1].get("updated_at", 0.0)),
+            )[:overflow]
+            for tid, _ in oldest:
+                self._transfers.pop(tid, None)
+
+    def get_system_info(self, agent_state: str = "online", paused: bool = False) -> dict:
+        sample = sample_system_resources()
+        disk_root = Path(os.environ.get("SystemDrive", "C:\\")) if os.name == "nt" else Path("/")
+        try:
+            usage = shutil.disk_usage(disk_root)
+            disk_total_gb = round(usage.total / (1024.0 ** 3), 2)
+            disk_free_gb = round(usage.free / (1024.0 ** 3), 2)
+        except OSError:
+            disk_total_gb = 0.0
+            disk_free_gb = 0.0
+
+        uptime_sec = int(max(0.0, time.time() - self.started_at))
+        if psutil is not None:
+            try:
+                uptime_sec = int(max(0.0, time.time() - float(psutil.boot_time())))
+            except Exception:
+                pass
+
+        return {
+            "os_info": f"{platform.system()} {platform.release()} ({platform.version()})",
+            "hostname": socket.gethostname(),
+            "cpu_count": os.cpu_count() or 1,
+            "cpu_percent": sample["cpu_percent"],
+            "ram_percent": sample["ram_percent"],
+            "ram_used_mb": sample["ram_used_mb"],
+            "ram_total_mb": sample["ram_total_mb"],
+            "disk_total_gb": disk_total_gb,
+            "disk_free_gb": disk_free_gb,
+            "uptime_sec": uptime_sec,
+            "agent_state": agent_state,
+            "paused": paused,
+        }
+
+    def read_file(self, args: dict) -> dict:
+        allowed, reason, _ = self.guardrails.breaker.check()
+        if not allowed:
+            return {"ok": False, "error": reason}
+
+        target = resolve_safe_path(args.get("path", ""), self.allowed_directories)
+        if not target.exists():
+            raise FileNotFoundError(f"FileNotFound: '{target}' does not exist.")
+        if not target.is_file():
+            raise IsADirectoryError(f"NotAFile: '{target}' is a directory.")
+
+        offset = max(0, int(args.get("offset") or 0))
+        req_length = args.get("length")
+        max_lines = (
+            max(1, min(int(req_length), MAX_READ_LINES))
+            if req_length is not None
+            else MAX_READ_LINES
+        )
+
+        with target.open("rb") as probe_fh:
+            probe = probe_fh.read(8192)
+        if _is_binary_bytes(probe):
+            return {
+                "ok": False,
+                "error": f"BinaryFileError: File '{target}' appears to be binary and cannot be read as text.",
+            }
+
+        collected: list[str] = []
+        bytes_read = 0
+        truncated = False
+        file_size = target.stat().st_size
+
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx < offset:
+                    continue
+                if len(collected) >= max_lines:
+                    truncated = True
+                    break
+                line_bytes = len(line.encode("utf-8", errors="replace"))
+                if bytes_read + line_bytes > MAX_READ_BYTES:
+                    if not collected:
+                        # Single very long line: slice cleanly to MAX_READ_BYTES
+                        slice_text = line.encode("utf-8", errors="replace")[:MAX_READ_BYTES].decode(
+                            "utf-8", errors="ignore"
+                        )
+                        collected.append(slice_text)
+                        bytes_read += len(slice_text.encode("utf-8"))
+                    truncated = True
+                    break
+                collected.append(line)
+                bytes_read += line_bytes
+
+        content = "".join(collected)
+        return {
+            "ok": True,
+            "message": f"Read {len(collected)} line(s) ({bytes_read} bytes) from {target}.",
+            "result": {
+                "path": str(target),
+                "content": content,
+                "offset": offset,
+                "lines_read": len(collected),
+                "bytes_read": bytes_read,
+                "size": file_size,
+                "truncated": truncated,
+            },
+        }
+
+    def write_file(self, args: dict) -> dict:
+        target = resolve_safe_path(args.get("path", ""), self.allowed_directories)
+        mode = str(args.get("mode") or "rewrite").strip().lower()
+        if mode not in ("rewrite", "append"):
+            raise ValueError("Invalid write_file mode; expected 'rewrite' or 'append'.")
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        if args.get("content_base64") is not None:
+            raw_bytes = base64.b64decode(str(args.get("content_base64") or ""))
+            open_mode = "ab" if mode == "append" else "wb"
+            with target.open(open_mode) as fh:
+                fh.write(raw_bytes)
+            bytes_written = len(raw_bytes)
+        else:
+            text = str(args.get("content") if args.get("content") is not None else "")
+            encoded = text.encode("utf-8")
+            open_mode = "a" if mode == "append" else "w"
+            with target.open(open_mode, encoding="utf-8") as fh:
+                fh.write(text)
+            bytes_written = len(encoded)
+
+        return {
+            "ok": True,
+            "message": f"Written {bytes_written} bytes to {target} ({mode}).",
+            "result": {
+                "path": str(target),
+                "bytes_written": bytes_written,
+                "mode": mode,
+            },
+        }
+
+    def list_directory(self, args: dict) -> dict:
+        target = resolve_safe_path(args.get("path", "."), self.allowed_directories)
+        if not target.exists():
+            raise FileNotFoundError(f"PathNotFound: '{target}' does not exist.")
+        if not target.is_dir():
+            raise NotADirectoryError(f"NotADirectory: '{target}' is not a directory.")
+
+        raw_depth = args.get("depth")
+        depth = DEFAULT_LIST_DEPTH if raw_depth is None else max(1, min(int(raw_depth), MAX_LIST_DEPTH))
+
+        entries: list[dict[str, Any]] = []
+        truncated = False
+
+        def walk_dir(current: Path, current_depth: int) -> None:
+            nonlocal truncated
+            try:
+                children = sorted(
+                    current.iterdir(),
+                    key=lambda p: (not p.is_dir(), p.name.lower()),
+                )
+            except PermissionError:
+                return
+
+            if len(children) > MAX_DIR_ENTRIES:
+                truncated = True
+                children = children[:MAX_DIR_ENTRIES]
+
+            for child in children:
+                is_dir = child.is_dir()
+                try:
+                    size = 0 if is_dir else child.stat().st_size
+                except OSError:
+                    size = 0
+                rel = str(child.relative_to(target))
+                entries.append(
+                    {
+                        "name": rel,
+                        "path": str(child),
+                        "type": "dir" if is_dir else "file",
+                        "tag": "[DIR]" if is_dir else "[FILE]",
+                        "size": size,
+                    }
+                )
+                if is_dir and current_depth < depth:
+                    walk_dir(child, current_depth + 1)
+
+        walk_dir(target, 1)
+        return {
+            "ok": True,
+            "message": f"Listed {len(entries)} entry(ies) in {target}.",
+            "result": {
+                "path": str(target),
+                "depth": depth,
+                "entries": entries,
+                "truncated": truncated,
+            },
+        }
+
+    def delete_path(self, args: dict) -> dict:
+        raw = str(args.get("path") or "")
+        target = resolve_safe_path(raw, self.allowed_directories)
+        if is_dangerous_root(target, raw):
+            raise PermissionError(
+                f"DeleteBlocked: Refusing to delete protected root path '{raw or target}'."
+            )
+        if not target.exists():
+            raise FileNotFoundError(f"PathNotFound: '{target}' does not exist.")
+
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+
+        return {
+            "ok": True,
+            "message": f"Deleted {target}.",
+            "result": {"deleted": True, "path": str(target)},
+        }
+
+    async def handle_tool_request(
+        self,
+        msg: dict,
+        agent_state: str = "online",
+        paused: bool = False,
+    ) -> dict:
+        request_id = str(msg.get("request_id") or msg.get("requestId") or "")
+        tool = str(msg.get("tool") or "")
+        args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
+
+        try:
+            if tool == "get_system_info":
+                info = self.get_system_info(agent_state=agent_state, paused=paused)
+                return {
+                    "type": "tool_response",
+                    "request_id": request_id,
+                    "ok": True,
+                    "message": "System telemetry collected.",
+                    "result": info,
+                    "error": None,
+                }
+
+            if tool == "execute_command":
+                res = await self.guardrails.execute_command(
+                    command=str(args.get("command") or ""),
+                    timeout_sec=args.get("timeout_sec"),
+                    shell=str(args.get("shell") or "auto"),
+                )
+                return {
+                    "type": "tool_response",
+                    "request_id": request_id,
+                    "ok": res["ok"],
+                    "message": (
+                        f"exit code {res['exit_code']} ({res['duration_ms']}ms)"
+                        if res["ok"]
+                        else str(res["error"] or "Command execution failed.")
+                    ),
+                    "result": {
+                        "stdout": res["stdout"],
+                        "stderr": res["stderr"],
+                        "exit_code": res["exit_code"],
+                        "duration_ms": res["duration_ms"],
+                        "truncated": res["truncated"],
+                        "status": res["status"],
+                    },
+                    "error": res["error"],
+                }
+
+            if tool == "read_file":
+                out = self.read_file(args)
+            elif tool == "write_file":
+                out = self.write_file(args)
+            elif tool == "list_directory":
+                out = self.list_directory(args)
+            elif tool == "delete_path":
+                out = self.delete_path(args)
+            else:
+                return {
+                    "type": "tool_response",
+                    "request_id": request_id,
+                    "ok": False,
+                    "message": f"UnknownTool: '{tool}' is not supported.",
+                    "result": None,
+                    "error": f"UnknownTool: '{tool}' is not supported.",
+                }
+
+            ok = bool(out.get("ok"))
+            err = out.get("error")
+            return {
+                "type": "tool_response",
+                "request_id": request_id,
+                "ok": ok,
+                "message": out.get("message") or err or ("Completed." if ok else "Failed."),
+                "result": out.get("result"),
+                "error": None if ok else str(err or out.get("message") or "Tool failed."),
+            }
+        except Exception as exc:  # noqa: BLE001 — preserve exact error
+            err_msg = str(exc)
+            return {
+                "type": "tool_response",
+                "request_id": request_id,
+                "ok": False,
+                "message": err_msg,
+                "result": None,
+                "error": err_msg,
+            }
+
+    def handle_file_chunk(self, msg: dict) -> dict:
+        self._evict_stale_transfers()
+        transfer_id = str(msg.get("transfer_id") or "")
+        seq = int(msg.get("seq") or 0)
+        total = max(1, int(msg.get("total") or 1))
+        name = Path(str(msg.get("name") or "upload.bin")).name
+        request_id = str(msg.get("request_id") or f"{transfer_id}:{seq}")
+        multi_file = bool(msg.get("multi_file"))
+
+        try:
+            raw_dest = str(msg.get("remote_path") or msg.get("remotePath") or name).strip()
+            default_base = _default_upload_dir()
+            dest = resolve_safe_path(raw_dest, self.allowed_directories, default_base=default_base)
+            if multi_file:
+                if raw_dest and raw_dest != name:
+                    if dest.exists() and not dest.is_dir():
+                        raise IsADirectoryError(
+                            "Target path is an existing file; specify a directory for multi-file upload."
+                        )
+                    dest = resolve_safe_path(str(dest / name), self.allowed_directories)
+                elif dest.exists() and dest.is_dir():
+                    dest = resolve_safe_path(str(dest / name), self.allowed_directories)
+            elif raw_dest.endswith(("/", "\\")) or (dest.exists() and dest.is_dir()):
+                dest = resolve_safe_path(str(dest / name), self.allowed_directories)
+
+            now = time.monotonic()
+            chunk_b64 = str(msg.get("data") or "")
+            state = self._transfers.setdefault(
+                transfer_id,
+                {"dest": dest, "total": total, "chunks": {}, "updated_at": now},
+            )
+            state["updated_at"] = now
+            state["chunks"][seq] = chunk_b64
+
+            if seq == total - 1:
+                assembled_b64 = "".join(state["chunks"].get(i, "") for i in range(total))
+                payload = base64.b64decode(assembled_b64)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(payload)
+                self._transfers.pop(transfer_id, None)
+                ok_msg = f"Uploaded {name} to {dest} ({len(payload)} bytes)."
+                return {
+                    "type": "file_chunk_ack",
+                    "request_id": request_id,
+                    "transfer_id": transfer_id,
+                    "seq": seq,
+                    "ok": True,
+                    "message": ok_msg,
+                    "result": {"path": str(dest), "bytes_written": len(payload)},
+                    "error": None,
+                }
+
+            return {
+                "type": "file_chunk_ack",
+                "request_id": request_id,
+                "transfer_id": transfer_id,
+                "seq": seq,
+                "ok": True,
+                "message": f"Chunk {seq + 1}/{total} received.",
+                "result": {"seq": seq, "total": total},
+                "error": None,
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._transfers.pop(transfer_id, None)
+            err_msg = f"FileTransferFailed: {exc}"
+            return {
+                "type": "file_chunk_ack",
+                "request_id": request_id,
+                "transfer_id": transfer_id,
+                "seq": seq,
+                "ok": False,
+                "message": err_msg,
+                "result": None,
+                "error": err_msg,
+            }

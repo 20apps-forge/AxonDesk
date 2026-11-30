@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "../../router/AppRouter";
 import { Badge, Button, Card, Form, Input, Modal, Select, Table, Text } from "../ui";
 import { toast } from "../../lib/toast";
 
@@ -9,10 +10,32 @@ const LOG_TONE = {
   rejected: "warning",
 };
 
-export function CommandLogs({ devices = [], logs = [], onCommand, running = false }) {
+function formatCommandOutput(result) {
+  if (!result) return "";
+  const data = result.data;
+  if (data && typeof data === "object") {
+    const parts = [];
+    if (typeof data.stdout === "string" && data.stdout) parts.push(data.stdout);
+    if (typeof data.stderr === "string" && data.stderr) parts.push(`[stderr]\n${data.stderr}`);
+    if (parts.length > 0) return parts.join("\n");
+    if (typeof data.output === "string" && data.output) return data.output;
+    if (typeof data.content === "string") return data.content;
+    return JSON.stringify(data, null, 2);
+  }
+  return result.error || result.message || "";
+}
+
+export function CommandLogs({
+  devices = [],
+  logs = [],
+  onCommand,
+  running = false,
+  loading = false,
+}) {
   const [deviceId, setDeviceId] = useState("");
   const [command, setCommand] = useState("");
   const [detail, setDetail] = useState(null);
+  const [lastResult, setLastResult] = useState(null);
 
   const selectedDeviceId = deviceId || devices[0]?.id || "";
 
@@ -21,20 +44,38 @@ export function CommandLogs({ devices = [], logs = [], onCommand, running = fals
       toast.warning("Device ID and command are required.");
       return;
     }
+    const targetDevice = selectedDeviceId.trim();
+    const targetCommand = command.trim();
     try {
       const result = await onCommand?.({
-        deviceId: selectedDeviceId.trim(),
-        command: command.trim(),
+        deviceId: targetDevice,
+        command: targetCommand,
       });
       const message = result?.message ?? result?.error ?? "Command executed.";
+      const ok = !result || result.ok !== false;
+      setLastResult({
+        deviceId: targetDevice,
+        command: targetCommand,
+        ok,
+        message,
+        output: formatCommandOutput(result) || message,
+      });
       toast.report({
         action: "command.exec",
-        deviceId: selectedDeviceId.trim(),
-        status: result && result.ok === false ? "error" : "ok",
+        deviceId: targetDevice,
+        status: ok ? "ok" : "error",
         message,
       });
     } catch (err) {
-      toast.error(err?.message ?? String(err));
+      const msg = err?.message ?? String(err);
+      setLastResult({
+        deviceId: targetDevice,
+        command: targetCommand,
+        ok: false,
+        message: msg,
+        output: msg,
+      });
+      toast.error(msg);
     }
   };
 
@@ -54,15 +95,24 @@ export function CommandLogs({ devices = [], logs = [], onCommand, running = fals
                   label: `${d.name || d.id} (${d.status})`,
                 }))}
               />
-            ) : (
-              <Input
-                label="Device ID"
+            ) : loading ? (
+              <Select
+                label="Device"
                 size="sm"
-                value={deviceId}
-                onChange={(e) => setDeviceId(e.target.value)}
-                placeholder="device-id"
-                required
+                value=""
+                disabled
+                options={[{ value: "", label: "Loading devices..." }]}
               />
+            ) : (
+              <div className="field">
+                <Text as="span" variant="label">Device</Text>
+                <div className="table-actions">
+                  <Text as="span" variant="caption" color="secondary">No devices registered.</Text>
+                  <Link to="/users/devices" className="btn btn--secondary btn--sm">
+                    Register device
+                  </Link>
+                </div>
+              </div>
             )}
             <Input
               label="Command"
@@ -70,14 +120,39 @@ export function CommandLogs({ devices = [], logs = [], onCommand, running = fals
               value={command}
               onChange={(e) => setCommand(e.target.value)}
               placeholder="hostname"
+              disabled={devices.length === 0}
               required
             />
-            <Button variant="primary" type="submit" loading={running}>
+            <Button
+              variant="primary"
+              type="submit"
+              loading={running}
+              disabled={!selectedDeviceId || devices.length === 0}
+            >
               Run
             </Button>
           </Form.Row>
         </Form>
       </Card>
+
+      {lastResult && (
+        <Card
+          title="Last output"
+          padding="sm"
+          actions={
+            <Badge tone={lastResult.ok ? "success" : "error"}>
+              {lastResult.ok ? "ok" : "error"}
+            </Badge>
+          }
+        >
+          <div className="stack-sm">
+            <Text as="div" variant="mono" color="secondary">
+              {lastResult.deviceId} · {lastResult.command} · {lastResult.message}
+            </Text>
+            <pre className="mono-pre">{lastResult.output || "—"}</pre>
+          </div>
+        </Card>
+      )}
 
       <Card title="Recent commands" padding="sm">
         <Table

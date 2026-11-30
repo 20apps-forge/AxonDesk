@@ -23,16 +23,39 @@ function getCorsOrigin(request: Request, env: HubEnv): string | null {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  if (allowlist.length === 0) {
-    try {
-      const reqUrl = new URL(request.url);
-      if (new URL(origin).origin === reqUrl.origin) return origin;
-    } catch {
-      return null;
-    }
+  if (allowlist.length > 0) {
+    return allowlist.includes(origin) ? origin : null;
+  }
+  try {
+    const reqUrl = new URL(request.url);
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.origin === reqUrl.origin) return origin;
+    const forwardedHost = request.headers.get("X-Forwarded-Host") || request.headers.get("Host");
+    if (forwardedHost && parsedOrigin.host === forwardedHost) return origin;
+  } catch {
     return null;
   }
-  return allowlist.includes(origin) ? origin : null;
+  return null;
+}
+
+function verifyCsrfRequest(request: Request, env: HubEnv): boolean {
+  const method = request.method.toUpperCase();
+  if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    return true;
+  }
+  // Explicit machine / token headers are immune to browser cookie CSRF
+  if (request.headers.get("Authorization") || request.headers.get("X-Admin-Key")) {
+    return true;
+  }
+  const origin = request.headers.get("Origin");
+  if (origin && !getCorsOrigin(request, env)) {
+    return false;
+  }
+  const customHeader = request.headers.get("X-Requested-With");
+  if (!origin && !customHeader) {
+    return false;
+  }
+  return true;
 }
 
 function applyCorsHeaders(headers: Headers, request: Request, env: HubEnv): void {
@@ -93,6 +116,15 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
   }
 
   try {
+    if (url.pathname.startsWith("/api/") && !verifyCsrfRequest(request, env)) {
+      const res = Response.json(
+        { ok: false, message: "Cross-origin state mutation blocked." },
+        { status: 403 }
+      );
+      applyCorsHeaders(res.headers, request, env);
+      return res;
+    }
+
     if (!env.HUB_DO && (url.pathname.startsWith("/api/") || url.pathname.startsWith("/mcp/") || url.pathname.startsWith("/ws/"))) {
       const res = Response.json(
         { ok: false, message: "HUB_DO Durable Object binding is not configured." },

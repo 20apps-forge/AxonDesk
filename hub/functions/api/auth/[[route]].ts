@@ -38,17 +38,6 @@ function buildSessionCookie(token: string, requestUrl: string, maxAgeSec = 60480
   return parts.join("; ");
 }
 
-function buildStrictSetupCookie(token: string, maxAgeSec = 604800): string {
-  return [
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
-    "HttpOnly",
-    "Secure",
-    "SameSite=Strict",
-    "Path=/",
-    `Max-Age=${maxAgeSec}`,
-  ].join("; ");
-}
-
 app.get("/setup-status", async (c) => {
   const stub = getHubStub(c.env);
   const res = await stub.fetch("https://do/internal/auth/setup-status");
@@ -77,7 +66,7 @@ app.post("/setup", async (c) => {
   });
   const issued = payload.sessionToken || payload.token;
   if (res.ok && payload.ok && issued) {
-    headers.set("Set-Cookie", buildStrictSetupCookie(issued));
+    headers.set("Set-Cookie", buildSessionCookie(issued, c.req.url));
   }
   return new Response(JSON.stringify(payload), { status: res.status, headers });
 });

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 
 const SESSION_COOKIE = "axondesk_session";
 
-function parseCookies(cookieHeader) {
+export function parseCookies(cookieHeader) {
   const map = {};
   if (!cookieHeader) return map;
   for (const part of cookieHeader.split(";")) {
@@ -21,12 +21,18 @@ function parseCookies(cookieHeader) {
   return map;
 }
 
-function extractToken(c) {
+export function extractBearer(c) {
   const authHeader = c.req.header("authorization") || "";
   if (authHeader.toLowerCase().startsWith("bearer ")) {
     const token = authHeader.slice(7).trim();
     if (token) return token;
   }
+  return "";
+}
+
+export function extractToken(c) {
+  const bearer = extractBearer(c);
+  if (bearer) return bearer;
   const cookies = parseCookies(c.req.header("cookie"));
   return cookies[SESSION_COOKIE] || null;
 }
@@ -66,28 +72,43 @@ function clearSessionCookie(c) {
   c.header("Set-Cookie", parts.join("; "));
 }
 
-function verifySameOriginOrHeader(c) {
+export function getAllowedOrigin(c, allowedOriginsRaw = process.env.ALLOWED_ORIGINS || "") {
+  const origin = c.req.header("origin");
+  if (!origin) return null;
+  const allowlist = String(allowedOriginsRaw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (allowlist.length > 0) {
+    return allowlist.includes(origin) ? origin : null;
+  }
+  const host = c.req.header("x-forwarded-host") || c.req.header("host");
+  if (!host) return null;
+  try {
+    return new URL(origin).host === host ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export function verifySameOriginOrHeader(c, allowedOriginsRaw = process.env.ALLOWED_ORIGINS || "") {
+  if (c.req.header("authorization") || c.req.header("x-admin-key")) {
+    return true;
+  }
+
   const customHeader = c.req.header("x-requested-with");
   const origin = c.req.header("origin");
-  const host = c.req.header("x-forwarded-host") || c.req.header("host");
 
-  if (origin && host) {
-    try {
-      const originHost = new URL(origin).host;
-      if (originHost !== host) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
+  if (origin && !getAllowedOrigin(c, allowedOriginsRaw)) {
+    return false;
   }
-  if (!origin && !customHeader && !c.req.header("authorization")) {
+  if (!origin && !customHeader) {
     return false;
   }
   return true;
 }
 
-export function createAuthRoutes(authDb) {
+export function createAuthRoutes(authDb, { hasLiveSocket = () => false } = {}) {
   const router = new Hono();
 
   router.use("*", async (c, next) => {
@@ -131,7 +152,7 @@ export function createAuthRoutes(authDb) {
   });
 
   router.get("/public-status", (c) => {
-    return c.json(authDb.getPublicStatus());
+    return c.json(authDb.getPublicStatus(hasLiveSocket));
   });
 
   router.get("/status", (c) => {
@@ -301,6 +322,7 @@ export function createAuthRoutes(authDb) {
       email: body.email,
       password: body.password,
       role: body.role || "user",
+      max_devices: body.max_devices,
     });
     if (!result.ok) {
       return c.json({ ok: false, message: result.message }, result.status);

@@ -179,6 +179,10 @@ app.post("/tools", async (c) => {
   );
 });
 
+const MAX_FILES_PER_BATCH = 20;
+const MAX_FILE_B64_CHARS = 7_000_000;
+const MAX_BATCH_B64_CHARS = 14_000_000;
+
 const filesSchema = z.object({
   deviceId: z.string().trim().min(1),
   remotePath: z.string().optional(),
@@ -186,10 +190,11 @@ const filesSchema = z.object({
     .array(
       z.object({
         name: z.string().min(1),
-        data: z.string(),
+        data: z.string().max(MAX_FILE_B64_CHARS, "File exceeds the 5 MB transfer limit."),
       })
     )
-    .min(1),
+    .min(1)
+    .max(MAX_FILES_PER_BATCH, `Max ${MAX_FILES_PER_BATCH} files allowed per batch.`),
 });
 
 app.post("/files", async (c) => {
@@ -197,9 +202,15 @@ app.post("/files", async (c) => {
   const raw = await c.req.json().catch(() => null);
   const parsed = filesSchema.safeParse(raw);
   if (!parsed.success) {
+    const firstMsg = parsed.error.issues[0]?.message || "Invalid file transfer payload.";
+    const status = firstMsg.includes("5 MB") ? 413 : 400;
+    return c.json({ ok: false, message: firstMsg }, status);
+  }
+  const totalChars = parsed.data.files.reduce((sum, f) => sum + f.data.length, 0);
+  if (totalChars > MAX_BATCH_B64_CHARS) {
     return c.json(
-      { ok: false, message: parsed.error.issues[0]?.message || "Invalid file transfer payload." },
-      400
+      { ok: false, message: "Total upload batch exceeds the 10 MB transfer limit." },
+      413
     );
   }
   return forwardJson(

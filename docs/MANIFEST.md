@@ -26,3 +26,4 @@ Index of all files in this folder. Update whenever a guide is added/removed.
 |---|---|---|
 | 2026-11-30 | Folder created; guide index planned | `README.md`, `MANIFEST.md` |
 | 2026-11-30 | Added Cloudflare Pages + DO deployment guide | `getting-started/deploy-hub.md`, `MANIFEST.md` |
+| 2026-11-30 | Synced `deploy-hub.md` with `/setup` bootstrap, standalone Node runtime, Admin User CRUD, and PWA icons (Phase 05) | `getting-started/deploy-hub.md`, `MANIFEST.md` |

@@ -58,46 +58,54 @@ export function UserSettingsPage({ onSettingsSaved }) {
       </div>
 
       <Section title="Profile & security">
-        <Form onSubmit={handleSaveProfile}>
-          <Form.Row>
-            <Input
-              label="Email"
-              size="sm"
-              value={user?.email || ""}
-              disabled
-            />
-            <Input
-              label="Name"
-              size="sm"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              required
-            />
-          </Form.Row>
-          <Form.Row>
-            <Input
-              label="Current password"
-              size="sm"
-              type="password"
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-              placeholder="Required when changing password"
-            />
-            <Input
-              label="New password"
-              size="sm"
-              type="password"
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="Minimum 8 characters"
-            />
-          </Form.Row>
-          <Form.Actions>
-            <Button variant="primary" size="sm" type="submit" loading={savingProfile}>
-              Save profile
-            </Button>
-          </Form.Actions>
-        </Form>
+        {user?.id === "admin-key" ? (
+          <Card padding="sm">
+            <Text as="span" variant="body" color="secondary">
+              Signed in with break-glass ADMIN_KEY; profile updates require a database user account.
+            </Text>
+          </Card>
+        ) : (
+          <Form onSubmit={handleSaveProfile}>
+            <Form.Row>
+              <Input
+                label="Email"
+                size="sm"
+                value={user?.email || ""}
+                disabled
+              />
+              <Input
+                label="Name"
+                size="sm"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                required
+              />
+            </Form.Row>
+            <Form.Row>
+              <Input
+                label="Current password"
+                size="sm"
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Required when changing password"
+              />
+              <Input
+                label="New password"
+                size="sm"
+                type="password"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="Minimum 8 characters"
+              />
+            </Form.Row>
+            <Form.Actions>
+              <Button variant="primary" size="sm" type="submit" loading={savingProfile}>
+                Save profile
+              </Button>
+            </Form.Actions>
+          </Form>
+        )}
       </Section>
 
       <Section title="API / MCP endpoint">

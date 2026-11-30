@@ -1,19 +1,20 @@
 # AxonDesk — Frozen Project Baseline & Forensic Audit
 
-- **Baseline Freeze Timestamp:** 2026-11-30T05:58:00-08:00
-- **Baseline Tag / Milestone:** `3-Tier Scope Lock + Cloudflare Pages Functions + Multi-User SQLite DO`
-- **Purpose:** Verified, zero-assumption single reference point before starting any further updates, fixes, or feature phases.
+- **Baseline Freeze Timestamp:** 2026-11-30T06:56:00-08:00 (Baseline v2 — synced with 22-issue Deep Forensic Production Audit)
+- **Baseline Tag / Milestone:** `3-Tier Scope Lock + Cloudflare Pages Functions + Multi-User SQLite DO + Guarded Desktop Agent`
+- **Purpose:** Verified, zero-assumption single reference point matched against `notes/2026-11-30-forensic-production-audit.md` and `notes/2026-11-30-001-production-readiness-audit-and-scope-lock.md` before starting Phase 01–05 bug fixes.
 
 ---
 
 ## 1. Verified Build, Test & Runtime Health (Measured)
 
-| Check | Exact Command | Verified Result (2026-11-30) |
+| Check | Exact Command | Verified Result (2026-11-30T06:56) |
 |---|---|---|
 | TypeScript (`hub/functions` + `hub/do-worker`) | `npm --prefix hub run typecheck` | **PASS** (0 errors; `tsc -p tsconfig.json --noEmit && tsc -p do-worker/tsconfig.json --noEmit`) |
-| TypeScript Unit Tests | `npx --yes tsx --test hub/src/lib/routingLogic.test.ts hub/src/auth/authLogic.test.ts` | **PASS** (8 / 8 passing) |
-| Node Unit Tests | `node --test server/authLogic.test.mjs hub/src/lib/apiHelpers.test.mjs` | **PASS** (8 / 8 passing) |
-| Production Frontend Build | `npm --prefix hub run build` (`NODE_ENV=production vite build`) | **PASS** (`dist/index.html` 0.89 kB, CSS `21.70 kB`, JS `219.02 kB`) |
+| Root `npm test` (`authLogic` + `server`) | `npm test` (`npx --yes tsx --test hub/src/auth/authLogic.test.ts && node --test server/authLogic.test.mjs`) | **PASS** (3/3 + 3/3 = **6 / 6** passing) |
+| Routing & API Helper Unit Tests | `npx --yes tsx --test hub/src/lib/routingLogic.test.ts && node --test hub/src/lib/apiHelpers.test.mjs` | **PASS** (5/5 + 5/5 = **10 / 10** passing) |
+| Python Agent Unit Tests | `python3 -m unittest agent/test_agent.py -v` | **PASS** (**10 / 10** passing in 1.666s) |
+| Production Frontend Build | `npm --prefix hub run build` (`NODE_ENV=production vite build`) | **PASS** (`dist/index.html` 0.89 kB, CSS `21.70 kB`, JS `219.02 kB`, 87 modules) |
 | Zero Demo Code in Prod Bundle | `grep` on `hub/dist/` for demo emails/passwords/`demoWorkspace` | **PASS** (`PROD_BUNDLE_CLEAN` — 0 matches; `demoWorkspace.js` fully tree-shaken) |
 | Zero Page-Local CSS / Inline Styles | `grep -rnE "style=\{\{|<style" hub/src/pages hub/src/components/sections` | **PASS** (0 matches) |
 | Live Browser Verification (Dev Server) | Headless Chromium (`playwright-cli`) on `http://localhost:3000` | **PASS** (`/setup` gate, Case A/B redirects, `/`, `/users/*`, `/admin/*`, reload persistence, Light/Dark, `390x844` mobile, 0 console errors) |
@@ -48,7 +49,7 @@
 - **PWA & SPA Routing Assets (`hub/public/`):**
   - `_redirects`: `/api/* 404`, `/mcp/* 404`, `/ws/* 404`, `/* /index.html 200`
   - `sw.js`: Cache `axondesk-v3`; disabled in Vite dev (`main.jsx` clears stale dev SWs/caches); bypasses `/api/`, `/mcp/`, `/ws/`, `/src/`, `/@vite`; caches production `/assets/` and falls back navigation requests offline to `/index.html`
-  - `manifest.webmanifest`, `favicon.svg`
+  - `manifest.webmanifest`, `favicon.svg`, `icons/icon-192.png` (192x192 PNG), `icons/icon-512.png` (512x512 PNG)
 
 ### 2.2 Active Edge Backend (`hub/functions/` + `hub/do-worker/`)
 - `hub/wrangler.jsonc`: Pages config (`name: "axondesk"`, `pages_build_output_dir: "dist"`, `HUB_DO` binding to `AxonHubDO` on `axondesk-hub-do`)
@@ -61,9 +62,9 @@
 - `hub/functions/mcp/[deviceId].ts`: Streamable HTTP MCP endpoint (`@modelcontextprotocol/sdk`) exposing `get_system_info`, `execute_command`, `read_file`, `write_file`, `list_directory`, `delete_path`
 - `hub/functions/ws/agent.ts`: WebSocket upgrade forwarder (`/ws/agent` → `AxonHubDO /ws`)
 
-### 2.3 Auxiliary / Secondary Runtimes
-- **Standalone Node Server (`server/`):** `server/index.mjs`, `server/authDb.mjs`, `server/authRoutes.mjs`, `server/authLogic.test.mjs` (Hono + `node:sqlite`).
-- **Desktop Agent (`agent/`):** `agent/agent.py`, `agent/config.example.json`, `agent/requirements.txt`, `agent/build.bat`.
+### 2.3 Standalone Node Production Runtime (`server/`) & Desktop Agent (`agent/`)
+- **Standalone Node Server (`server/`):** `server/index.mjs`, `server/authDb.mjs`, `server/authRoutes.mjs`, `server/workspaceRoutes.mjs`, `server/mcpRoutes.mjs`, `server/wsAgent.mjs`, `server/authLogic.test.mjs` (Hono + `node:sqlite` + pure-Node RFC 6455 WS broker; supports `scrypt` & `pbkdf2$` verification, CSRF/CORS, `/api/auth/*`, `/api/users/*`, `/api/admin/*`, `/mcp/:deviceId`, `/ws/agent`).
+- **Desktop Agent (`agent/`):** `agent/agent.py`, `agent/guardrails.py`, `agent/tools.py`, `agent/tray.py`, `agent/config.example.json`, `agent/requirements.txt`, `agent/build.bat`, `agent/test_agent.py`.
 
 ---
 
@@ -86,34 +87,36 @@
 - `users (id, name, email UNIQUE, password_hash [PBKDF2-SHA256 100k], role ['user'|'admin'], status ['active'|'suspended'], max_devices, created_at)`
 - `sessions (token_hash PK [SHA-256], user_id, role, expires_at [7d], created_at)`
 - `devices (id PK, user_id, name, token_hash [SHA-256], status, os_info, cpu_percent, ram_percent, ram_used_mb, ram_total_mb, last_seen, paused, created_at)`
-- `command_logs (id PK AUTOINCREMENT, user_id, device_id, tool_name, summary, status ['ok'|'error'|'timeout'|'rejected'], duration_ms, error_message, created_at)`
+- `command_logs (id PK AUTOINCREMENT, user_id, device_id, tool_name, summary, status ['ok'|'error'|'timeout'|'rejected'], duration_ms, error_message, output, created_at)`
 - `system_settings (key PK, value)` — seeded defaults: `setup_completed="false"`, `registration_enabled="true"`, `default_max_ram="85"`, `default_max_cpu="90"`, `default_timeout_sec="15"`
 
 ### 4.2 Pages Functions Endpoints
 - **Auth (`/api/auth`):** `GET /setup-status`, `POST /setup` (atomic single-run admin creation; returns `403` once initialized), `GET /public-status`, `GET /status`, `GET /me`, `POST /register` (requires setup completed; always `role='user'`), `POST /login`, `POST /admin/login` (`{ adminKey }` or `{ email, password }`), `POST /logout`, `POST /profile`
 - **User Workspace (`/api/users`, strict `user_id` ownership):** `GET /devices`, `POST /devices` (quota enforced), `GET /devices/:id`, `POST /devices/:id/rotate-token`, `POST /devices/:id/pause`, `DELETE /devices/:id`, `GET /logs`, `POST /commands`, `POST /tools`, `POST /files`
-- **Admin Panel (`/api/admin`, admin role or `X-Admin-Key`):** `GET /stats`, `GET /users`, `PATCH /users/:id` (suspend revokes sessions & disconnects devices; quota update), `GET /devices`, `POST /devices/:id/kill` (emergency pause + force WS disconnect), `GET /logs`, `GET /settings`, `PUT /settings`
+- **Admin Panel (`/api/admin`, admin role or `X-Admin-Key`):** `GET /stats`, `GET /users`, `POST /users` (create user/admin), `PATCH /users/:id` (suspend revokes sessions & disconnects devices; role toggle; quota update; self/last-admin guards), `DELETE /users/:id` (atomic cleanup + WS close; self/last-admin guards), `GET /devices`, `POST /devices/:id/kill` (emergency pause + force WS disconnect), `GET /logs`, `GET /settings`, `PUT /settings`
 - **MCP & Agent:** `ALL /mcp/:deviceId` (`?token=` or Bearer device token), `GET /ws/agent` (WebSocket upgrade)
 
 ---
 
-## 5. Honest Forensic Audit — Known Gaps, Legacy Files & Limitations
+## 5. Honest Forensic Audit — Known Gaps, Legacy Files & Limitations (Synced with `2026-11-30` Forensic Audit: **22 Issues**)
 
-Do **NOT** assume these work until explicitly implemented and verified:
+Full line-by-line code proof lives in `notes/2026-11-30-forensic-production-audit.md` and `notes/2026-11-30-001-production-readiness-audit-and-scope-lock.md`:
 
-1. **CRITICAL — `agent/agent.py` Protocol & Config Mismatch vs `AxonHubDO`:**
-   - `agent/agent.py` line 178 reads `cfg["hub_url"]`, whereas `DEFAULT_CONFIG` defines `"hub_ws_url"` → raises `KeyError` on startup unless updated.
-   - `agent/agent.py` expects `"command"` / `"file.push"` frames and emits `"result"` + `"mem_percent"`, whereas `AxonHubDO` (`hub/do-worker/src/index.ts`) & `project/ARCHITECTURE.md` expect an initial `"auth"` frame, `"heartbeat"` (`device_id`, `ram_percent`, `agent_state`), `"tool_request"` (`get_system_info`, `execute_command`, `read_file`, `write_file`, `list_directory`, `delete_path`) → `"tool_response"`, and `"file_chunk"` → `"file_chunk_ack"`.
-2. **Node Standalone Server (`server/`) Scope Boundary:**
-   - `server/index.mjs` (`npm run start`) serves `hub/dist/`, `GET /api/health`, and full `/api/auth/*` parity via `server/authRoutes.mjs` + `node:sqlite` (`GET /setup-status`, `POST /setup`, `GET /public-status`, `GET /status`, `GET /me`, `POST /register`, `POST /login`, `POST /admin/login`, `POST /logout`, `POST /profile`, `/bootstrap`, `/password`, `/users`).
-   - Non-auth workspace/fleet/agent endpoints (`/api/users/*`, `/api/admin/*`, `/mcp/:deviceId`, `/ws/agent`) run on Cloudflare Pages Functions + `AxonHubDO` (`hub/functions/` + `hub/do-worker/`).
-3. **Missing PWA PNG Icons:**
-   - `hub/public/manifest.webmanifest` declares `/icons/icon-192.png` and `/icons/icon-512.png`, but `hub/public/icons/` currently contains only `.gitkeep`.
-4. **Legacy Files Still Present on Disk:**
-   - `hub/worker/hub-do.ts`, `hub/worker/index.ts`, `hub/worker/mcp-tools.ts` (original single-worker prototype from `20apps-forge/AxonDesk`; excluded from `hub/tsconfig.json` and `hub/wrangler.jsonc`).
-   - `hub/src/auth/AuthContext.jsx`, `demoAuth.js`, `prodAuth.js`, `mode.js` (superseded by `hub/src/lib/auth.js` + `hub/src/lib/demoWorkspace.js`; note `hub/src/auth/authLogic.ts` & `authLogic.test.ts` remain actively tested by `npm test`).
-5. **Cloudflare Live Deployment Not Yet Executed:**
-   - Local `tsc` and `vite build` are verified; `wrangler deploy` (`deploy:do` and `deploy:pages`) has not been run against a live Cloudflare account from this environment.
+1. **Node Production Entry (`server/`) vs. Edge DO (`hub/do-worker/`) [Phase 01 — RESOLVED]:**
+   - `BUG-01`/`BUG-02`: `server/index.mjs` now mounts `/api/users/*`, `/api/admin/*`, `/mcp/:deviceId`, and `/ws/agent` via `server/{workspaceRoutes,mcpRoutes,wsAgent}.mjs`, with unified SQLite schema + `scrypt`/`pbkdf2$` password verification in `server/authDb.mjs`.
+   - `BUG-06`: Removed `ADMIN_KEY` backdoor user creation from `/api/auth/login` and gated `loginAdmin({ adminKey })` behind setup completion in both Node and `AxonHubDO`.
+2. **Pages Functions Auth, Cookies, CSRF & RBAC [Phase 01 — RESOLVED]:**
+   - `BUG-03`/`BUG-04`/`BUG-05`/`BUG-07`/`BUG-08`: Wired stored `axondesk.hubUrl` into `authFetch` + documented `ALLOWED_ORIGINS`; switched `/api/auth/setup` to `buildSessionCookie`; `AuthProvider` + `SetupGuard` now fail closed (`initialized = null`, `authError` + `Retry`); added self-lockout/last-admin guards in `AxonHubDO.handleAdminUpdateUser`; enforced CSRF `Origin`/`X-Requested-With` guard in `_middleware.ts` & `server/index.mjs`.
+3. **DO WebSocket & Desktop Agent Protocol (`agent/` + `AxonHubDO`) [Phase 02 — RESOLVED]:**
+   - `BUG-09`/`BUG-10`/`BUG-11`/`BUG-12`/`BUG-13`: `AxonHubDO` now verifies token/auth before evicting existing device sockets, enforces `getAuthenticatedDeviceSockets` for liveness/dispatch, adds a +3s DO deadline margin + `alarm()` KV sweep for timed-out requests, sends pause+disconnect (without exiting `AxonDesk.exe`) and syncs `paused` + `guardrails` on `auth_ok` & `PUT /api/admin/settings` broadcast; `agent/` stabilizes rapid CPU sampling, evicts stale `_transfers` via TTL, and restarts reconnect on `heartbeat_loop` errors (`12/12` unit tests).
+4. **Command Output, File Transfer & MCP Schema Parity [Phase 03 — RESOLVED]:**
+   - `BUG-14`/`BUG-15`/`BUG-16`: `command_logs` now stores & returns real `stdout`/`stderr` (`output` column + migration) and `CommandLogs.jsx` renders immediate `Last output` card; multi-file uploads without trailing `/` safely target directories (rejecting existing regular files), enforce 5 MB/file & 10 MB/batch caps across UI/Edge/DO/Node, clear queue after upload, and use unique keys; `/mcp/:deviceId` exposes `shell`, `offset`, `length`, `content`, `mode`, and `depth` with `write_file` payload validation.
+5. **UI Parity, Live Status & Demo Sync [Phase 04 — RESOLVED]:**
+   - `BUG-17`/`BUG-18`/`BUG-19`/`BUG-20`: Wired real Hub reachability (`online`) across `PublicShell`, `UserWorkspace`, and `AdminPanel`; `PublicHome` shows live `active_agents`/`total_devices` and respects `registration_enabled`; `demoWorkspace.js` aligned with DO structured tools, offline pause preservation, setup ownership, stats, and regex/length caps; added full Admin User Create/Role/Delete CRUD in `AxonHubDO`, Edge routes, and `AdminUsersTable.jsx` plus `admin-key` Settings notice; guarded device detail buttons with `busy`, improved FileTransfer/CommandLogs loading/empty selectors, and made `NotFoundPage` tier-aware.
+6. **PWA Icons, Telemetry Counts & Legacy Dead Files [Phase 05 — RESOLVED]:**
+   - `BUG-21`/`BUG-22`: Generated valid `hub/public/icons/icon-192.png` (192x192) and `hub/public/icons/icon-512.png` (512x512) served HTTP 200 and bundled into `hub/dist/icons/`; added shared `isDeviceLiveOnline` helper in `AxonHubDO` so paused/stale sockets are excluded from `active_agents`; removed verified unused legacy files `hub/worker/*` and `hub/src/auth/{AuthContext.jsx,demoAuth.js,prodAuth.js,mode.js}` (retaining `authLogic.ts` & `authLogic.test.ts`).
+7. **Cloudflare Live Deployment Not Yet Executed:**
+   - Local `tsc`, full unit test suite (32/32 passing), `vite build`, and live Chromium verification are complete; `wrangler deploy` (`deploy:do` and `deploy:pages`) requires running against your live Cloudflare account credentials.
 
 ---
 

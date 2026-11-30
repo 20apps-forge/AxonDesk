@@ -1,9 +1,23 @@
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createAuthDb } from "./authDb.mjs";
-import { createAuthRoutes } from "./authRoutes.mjs";
+import {
+  createAuthRoutes,
+  extractBearer,
+  extractToken,
+  getAllowedOrigin,
+  verifySameOriginOrHeader,
+} from "./authRoutes.mjs";
+import { createAgentBroker } from "./wsAgent.mjs";
+import { createAdminWorkspaceRoutes, createUserWorkspaceRoutes } from "./workspaceRoutes.mjs";
+import { createMcpRoutes } from "./mcpRoutes.mjs";
+
+const ALLOWED_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+const ALLOWED_HEADERS = "Content-Type, Authorization, X-Admin-Key, X-Requested-With, Mcp-Session-Id";
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -19,68 +33,186 @@ const MIME_TYPES = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-const DIST_DIR = path.resolve(process.cwd(), "hub", "dist");
-const port = Number(process.env.PORT || 3000);
-const authDb = createAuthDb();
+function safeEqualText(a, b) {
+  const da = crypto.createHash("sha256").update(String(a)).digest();
+  const db = crypto.createHash("sha256").update(String(b)).digest();
+  return crypto.timingSafeEqual(da, db);
+}
 
-const app = new Hono();
+export function createProductionApp({
+  authDb,
+  broker,
+  distDir = path.resolve(process.cwd(), "hub", "dist"),
+  getAdminKey = () => process.env.ADMIN_KEY || "",
+  getAllowedOrigins = () => process.env.ALLOWED_ORIGINS || "",
+} = {}) {
+  const app = new Hono();
 
-app.use("*", async (c, next) => {
-  await next();
-  c.header("X-Content-Type-Options", "nosniff");
-  c.header("Referrer-Policy", "strict-origin-when-cross-origin");
-});
+  app.use("*", async (c, next) => {
+    const allowedOrigin = getAllowedOrigin(c, getAllowedOrigins());
+    if (c.req.method === "OPTIONS") {
+      const headers = new Headers({
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+      });
+      if (allowedOrigin) {
+        headers.set("Access-Control-Allow-Origin", allowedOrigin);
+        headers.set("Access-Control-Allow-Credentials", "true");
+        headers.set("Access-Control-Allow-Methods", ALLOWED_METHODS);
+        headers.set("Access-Control-Allow-Headers", ALLOWED_HEADERS);
+        headers.set("Vary", "Origin");
+      }
+      return new Response(null, { status: 204, headers });
+    }
 
-app.route("/api/auth", createAuthRoutes(authDb));
+    await next();
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Referrer-Policy", "strict-origin-when-cross-origin");
+    if (allowedOrigin) {
+      c.header("Access-Control-Allow-Origin", allowedOrigin);
+      c.header("Access-Control-Allow-Credentials", "true");
+      c.header("Access-Control-Allow-Methods", ALLOWED_METHODS);
+      c.header("Access-Control-Allow-Headers", ALLOWED_HEADERS);
+      c.header("Vary", "Origin");
+    }
+  });
 
-app.get("/api/health", (c) => {
-  return c.json({ ok: true, mode: "production", ...authDb.getStatus() });
-});
+  // CSRF guard on all /api/* state-changing methods
+  app.use("/api/*", async (c, next) => {
+    if (c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS") {
+      if (!verifySameOriginOrHeader(c, getAllowedOrigins())) {
+        return c.json({ ok: false, message: "Cross-origin state mutation blocked." }, 403);
+      }
+    }
+    await next();
+  });
 
-app.get("*", async (c) => {
-  const reqPath = c.req.path;
-  if (reqPath.startsWith("/api/")) {
+  // Populate sessionUser / adminKeyValid for protected API and MCP endpoints
+  app.use("*", async (c, next) => {
+    const p = c.req.path;
+    if (!p.startsWith("/api/") && !p.startsWith("/mcp/")) {
+      return next();
+    }
+
+    const token = extractToken(c);
+    const user = token ? authDb.verifySession(token) : null;
+    const configuredKey = String(getAdminKey() || "").trim();
+    const providedKey = (c.req.header("x-admin-key") || "").trim() || extractBearer(c);
+    const adminKeyValid = Boolean(configuredKey && providedKey && safeEqualText(providedKey, configuredKey));
+
+    c.set("sessionToken", token || "");
+    c.set("sessionUser", user);
+    c.set("adminKeyValid", adminKeyValid);
+
+    if (p.startsWith("/api/users")) {
+      if (!user) {
+        return c.json({ ok: false, message: "User authentication required." }, 401);
+      }
+    }
+
+    if (p.startsWith("/api/admin")) {
+      if (user?.role !== "admin" && !adminKeyValid) {
+        return c.json({ ok: false, message: "Administrator authentication required." }, 403);
+      }
+    }
+
+    if (p.startsWith("/mcp/")) {
+      const parts = p.split("/").filter(Boolean);
+      const deviceId = parts[1] ? decodeURIComponent(parts[1]) : "";
+      const devToken = (c.req.query("token") || extractBearer(c)).trim();
+      if (!deviceId || !devToken) {
+        return c.json(
+          { ok: false, message: "Device ID and device token (?token= or Bearer) are required." },
+          401
+        );
+      }
+      const check = authDb.verifyMcpAccess(deviceId, devToken);
+      if (!check.ok) {
+        return c.json({ ok: false, message: check.message }, check.status || 401);
+      }
+    }
+
+    return next();
+  });
+
+  app.route("/api/auth", createAuthRoutes(authDb, { hasLiveSocket: (id) => broker.hasLiveSocket(id) }));
+  app.route("/api/users", createUserWorkspaceRoutes(authDb, broker));
+  app.route("/api/admin", createAdminWorkspaceRoutes(authDb, broker));
+  app.route("/mcp", createMcpRoutes(authDb, broker));
+
+  app.get("/api/health", (c) => {
+    return c.json({
+      ok: true,
+      mode: "production",
+      ...authDb.getStatus(),
+      ...authDb.getPublicStatus((id) => broker.hasLiveSocket(id)),
+    });
+  });
+
+  app.all("/ws/*", (c) => {
+    return c.json({ ok: false, message: "Expected Upgrade: websocket header." }, 426);
+  });
+
+  app.all("/api/*", (c) => {
     return c.json({ ok: false, message: "Not found." }, 404);
-  }
+  });
 
-  if (!fs.existsSync(DIST_DIR)) {
-    return c.text("Production bundle not found. Run `npm run build` first.", 503);
-  }
+  app.all("/mcp/*", (c) => {
+    return c.json({ ok: false, message: "Not found." }, 404);
+  });
 
-  const normalized = path.posix.normalize(reqPath).replace(/^\/+/, "");
-  const candidate = path.resolve(DIST_DIR, normalized);
-  const insideDist = candidate === DIST_DIR || candidate.startsWith(DIST_DIR + path.sep);
+  app.get("*", async (c) => {
+    if (!fs.existsSync(distDir)) {
+      return c.text("Production bundle not found. Run `npm run build` first.", 503);
+    }
 
-  if (insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-    const ext = path.extname(candidate).toLowerCase();
-    const contentType = MIME_TYPES[ext] || "application/octet-stream";
-    const body = fs.readFileSync(candidate);
-    const cache = candidate.includes(`${path.sep}assets${path.sep}`)
-      ? "public, max-age=31536000, immutable"
-      : "no-cache";
-    return new Response(body, {
+    const reqPath = c.req.path;
+    const normalized = path.posix.normalize(reqPath).replace(/^\/+/, "");
+    const candidate = path.resolve(distDir, normalized);
+    const insideDist = candidate === distDir || candidate.startsWith(distDir + path.sep);
+
+    if (insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      const ext = path.extname(candidate).toLowerCase();
+      const contentType = MIME_TYPES[ext] || "application/octet-stream";
+      const body = fs.readFileSync(candidate);
+      const cache = candidate.includes(`${path.sep}assets${path.sep}`)
+        ? "public, max-age=31536000, immutable"
+        : "no-cache";
+      return new Response(body, {
+        status: 200,
+        headers: {
+          "Content-Type": contentType,
+          "Cache-Control": cache,
+        },
+      });
+    }
+
+    const indexFile = path.join(distDir, "index.html");
+    if (!fs.existsSync(indexFile)) {
+      return c.text("index.html not found in hub/dist.", 503);
+    }
+    const html = fs.readFileSync(indexFile, "utf-8");
+    return new Response(html, {
       status: 200,
       headers: {
-        "Content-Type": contentType,
-        "Cache-Control": cache,
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache",
       },
     });
-  }
-
-  const indexFile = path.join(DIST_DIR, "index.html");
-  if (!fs.existsSync(indexFile)) {
-    return c.text("index.html not found in hub/dist.", 503);
-  }
-  const html = fs.readFileSync(indexFile, "utf-8");
-  return new Response(html, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-cache",
-    },
   });
-});
 
-serve({ fetch: app.fetch, port, hostname: "0.0.0.0" }, (info) => {
-  console.log(`AxonDesk production server listening on http://0.0.0.0:${info.port}`);
-});
+  return app;
+}
+
+const isEntrypoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntrypoint) {
+  const port = Number(process.env.PORT || 3000);
+  const authDb = createAuthDb();
+  const broker = createAgentBroker(authDb);
+  const app = createProductionApp({ authDb, broker });
+
+  const httpServer = serve({ fetch: app.fetch, port, hostname: "0.0.0.0" }, (info) => {
+    console.log(`AxonDesk production server listening on http://0.0.0.0:${info.port}`);
+  });
+  broker.attachToServer(httpServer);
+}

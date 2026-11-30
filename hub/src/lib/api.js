@@ -161,11 +161,26 @@ export const api = {
     return requestJson("/api/admin/users", { method: "GET" });
   },
 
+  async createAdminUser(payload) {
+    if (import.meta.env.DEV) return (await loadDemo()).adminCreateUser(payload);
+    return requestJson("/api/admin/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
   async updateAdminUser(userId, patch) {
     if (import.meta.env.DEV) return (await loadDemo()).adminUpdateUser(userId, patch);
     return requestJson(`/api/admin/users/${encodeURIComponent(userId)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
+    });
+  },
+
+  async deleteAdminUser(userId) {
+    if (import.meta.env.DEV) return (await loadDemo()).adminDeleteUser(userId);
+    return requestJson(`/api/admin/users/${encodeURIComponent(userId)}`, {
+      method: "DELETE",
     });
   },
 

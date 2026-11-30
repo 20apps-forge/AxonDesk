@@ -1,5 +1,5 @@
 import { Link } from "../../router/AppRouter";
-import { Badge, Card, Icon, Table, Text } from "../ui";
+import { Badge, Button, Card, Icon, Table, Text } from "../ui";
 
 const AI_CLIENTS = [
   {
@@ -91,7 +91,10 @@ const GUARDRAIL_ROWS = [
 ];
 
 export function PublicHome({ status, host = "hub.yourdomain.com" }) {
-  const serviceOnline = status?.service !== "offline";
+  const serviceOnline = Boolean(status?.ok && status?.service === "online");
+  const registrationClosed = status?.registration_enabled === false;
+  const activeAgents = typeof status?.active_agents === "number" ? status.active_agents : 0;
+  const totalDevices = typeof status?.total_devices === "number" ? status.total_devices : 0;
 
   const quickstartSteps = [
     {
@@ -128,9 +131,15 @@ export function PublicHome({ status, host = "hub.yourdomain.com" }) {
           </Text>
 
           <div className="landing-hero__actions">
-            <Link to="/users/register" className="btn btn--primary btn--md">
-              Create Free Account
-            </Link>
+            {registrationClosed ? (
+              <Button variant="secondary" size="md" disabled>
+                Registration Closed
+              </Button>
+            ) : (
+              <Link to="/users/register" className="btn btn--primary btn--md">
+                Create Free Account
+              </Link>
+            )}
             <Link to="/users/login" className="btn btn--secondary btn--md">
               Sign In
             </Link>
@@ -143,9 +152,16 @@ export function PublicHome({ status, host = "hub.yourdomain.com" }) {
               <Icon name="terminal" size={14} />
               <Text as="span" variant="label">AI Prompt → Edge Hub → Home-PC</Text>
             </div>
-            <Badge tone={serviceOnline ? "success" : "warning"}>
-              {serviceOnline ? "WSS Active" : "Edge Ready"}
-            </Badge>
+            <div className="pill-row">
+              {serviceOnline && (
+                <Badge tone="neutral">
+                  {activeAgents}/{totalDevices} online
+                </Badge>
+              )}
+              <Badge tone={serviceOnline ? "success" : "warning"}>
+                {serviceOnline ? "WSS Active" : status === null ? "Connecting" : "Hub Offline"}
+              </Badge>
+            </div>
           </div>
 
           <div className="landing-terminal__body">

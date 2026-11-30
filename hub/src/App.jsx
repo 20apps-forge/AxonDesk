@@ -47,8 +47,8 @@ function UserWorkspace() {
       if (res.ok && Array.isArray(res.devices)) {
         setDevices(res.devices);
         setHubOnline(true);
-      } else if (res.status === 0) {
-        setHubOnline(false);
+      } else {
+        setHubOnline(res.status > 0 && res.status < 500);
       }
       return res;
     } finally {
@@ -193,6 +193,7 @@ function UserWorkspace() {
             element: (
               <UserFilesPage
                 devices={devices}
+                loading={loadingDevices}
                 onSend={handleSendFiles}
                 sending={sendingFiles}
               />
@@ -208,6 +209,7 @@ function UserWorkspace() {
                 onRefresh={refreshLogs}
                 running={runningCommand}
                 loading={loadingLogs}
+                loadingDevices={loadingDevices}
               />
             ),
           },
@@ -223,23 +225,30 @@ function UserWorkspace() {
 }
 
 function AdminPanel() {
+  const { user } = useAuth();
   const [stats, setStats] = useState(null);
   const [users, setUsers] = useState([]);
   const [devices, setDevices] = useState([]);
   const [logs, setLogs] = useState([]);
   const [settings, setSettings] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [adminHubOnline, setAdminHubOnline] = useState(true);
 
   const refreshAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [sRes, uRes, dRes, lRes, cfgRes] = await Promise.all([
+      const responses = await Promise.all([
         api.getAdminStats(),
         api.listAdminUsers(),
         api.listAdminDevices(),
         api.listAdminLogs(150),
         api.getAdminSettings(),
       ]);
+      const [sRes, uRes, dRes, lRes, cfgRes] = responses;
+      const anyReachable = responses.some(
+        (r) => r?.ok || (typeof r?.status === "number" && r.status > 0 && r.status < 500)
+      );
+      setAdminHubOnline(anyReachable);
       if (sRes?.ok && sRes.stats) setStats(sRes.stats);
       if (uRes?.ok && Array.isArray(uRes.users)) setUsers(uRes.users);
       if (dRes?.ok && Array.isArray(dRes.devices)) setDevices(dRes.devices);
@@ -254,8 +263,20 @@ function AdminPanel() {
     refreshAll();
   }, [refreshAll]);
 
+  const handleCreateUser = async (payload) => {
+    const res = await api.createAdminUser(payload);
+    if (res?.ok) await refreshAll();
+    return res;
+  };
+
   const handleUpdateUser = async (userId, patch) => {
     const res = await api.updateAdminUser(userId, patch);
+    if (res?.ok) await refreshAll();
+    return res;
+  };
+
+  const handleDeleteUser = async (userId) => {
+    const res = await api.deleteAdminUser(userId);
     if (res?.ok) await refreshAll();
     return res;
   };
@@ -273,7 +294,7 @@ function AdminPanel() {
   };
 
   return (
-    <AdminLayout online>
+    <AdminLayout online={adminHubOnline}>
       <Routes
         routes={[
           { path: "/admin/login", element: <RedirectTo to="/admin/dashboard" /> },
@@ -294,9 +315,12 @@ function AdminPanel() {
             element: (
               <AdminUsersPage
                 users={users}
+                currentUserId={user?.id || ""}
                 loading={loading}
                 onRefresh={refreshAll}
+                onCreateUser={handleCreateUser}
                 onUpdateUser={handleUpdateUser}
+                onDeleteUser={handleDeleteUser}
               />
             ),
           },
@@ -326,23 +350,67 @@ function AdminPanel() {
   );
 }
 
-function TierRouter() {
-  const { tier, pathname } = useLocation();
-  const { ready, initialized, user, isAdmin } = useAuth();
+function PublicShell() {
+  const [publicStatus, setPublicStatus] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getPublicStatus()
+      .then((res) => {
+        if (!active) return;
+        if (res && res.ok && res.service === "online") {
+          setPublicStatus(res);
+        } else {
+          setPublicStatus({
+            ok: false,
+            service: "offline",
+            active_agents: 0,
+            total_devices: 0,
+            registration_enabled: res?.registration_enabled,
+          });
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setPublicStatus({ ok: false, service: "offline", active_agents: 0, total_devices: 0 });
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const publicOnline = Boolean(publicStatus?.ok && publicStatus?.service === "online");
 
   return (
-    <SetupGuard ready={ready} initialized={initialized} isAdmin={isAdmin}>
+    <PublicLayout online={publicOnline}>
+      <Routes
+        routes={[
+          { path: "/", element: <HomePage status={publicStatus} /> },
+          { path: "*", element: <NotFoundPage /> },
+        ]}
+      />
+    </PublicLayout>
+  );
+}
+
+function TierRouter() {
+  const { tier, pathname } = useLocation();
+  const { ready, initialized, authError, refreshSession, user, isAdmin } = useAuth();
+
+  return (
+    <SetupGuard
+      ready={ready}
+      initialized={initialized}
+      isAdmin={isAdmin}
+      authError={authError}
+      onRetry={refreshSession}
+    >
       {tier === "setup" ? (
         <AdminSetupPage />
       ) : tier === "public" ? (
-        <PublicLayout online>
-          <Routes
-            routes={[
-              { path: "/", element: <HomePage /> },
-              { path: "*", element: <NotFoundPage /> },
-            ]}
-          />
-        </PublicLayout>
+        <PublicShell />
       ) : !ready ? (
         <div className="auth-shell">
           <Text as="span" variant="caption">Checking session...</Text>

@@ -7,7 +7,7 @@ import {
   useState,
 } from "react";
 import { classifyRouteTier, normalizePathname, resolveSetupRedirect } from "../lib/routingLogic";
-import { Text } from "../components/ui";
+import { Button, Text } from "../components/ui";
 
 /**
  * Prefix-aware history router (/, /users/*, /admin/*).
@@ -99,7 +99,7 @@ export function Link({ to, children, className, onClick, ...rest }) {
   );
 }
 
-export function SetupGuard({ ready, initialized, isAdmin, children }) {
+export function SetupGuard({ ready, initialized, isAdmin, authError, onRetry, children }) {
   const { pathname, navigate } = useLocation();
   const redirectTarget =
     ready && initialized !== null
@@ -111,6 +111,19 @@ export function SetupGuard({ ready, initialized, isAdmin, children }) {
       navigate(redirectTarget, { replace: true });
     }
   }, [redirectTarget, navigate]);
+
+  if (ready && authError && initialized === null) {
+    return (
+      <div className="auth-shell">
+        <Text as="span" variant="body" color="error">{authError}</Text>
+        {onRetry && (
+          <Button variant="secondary" size="sm" onClick={onRetry}>
+            Retry
+          </Button>
+        )}
+      </div>
+    );
+  }
 
   if (!ready || initialized === null) {
     return (

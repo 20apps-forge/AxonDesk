@@ -26,14 +26,42 @@ app.get("/users", async (c) => {
   return forwardJson(await getStub(c.env).fetch("https://do/internal/admin/users"));
 });
 
+app.post("/users", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  return forwardJson(
+    await getStub(c.env).fetch("https://do/internal/admin/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+  );
+});
+
 app.patch("/users/:id", async (c) => {
   const id = encodeURIComponent(c.req.param("id"));
-  const body = await c.req.json().catch(() => ({}));
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const actorId =
+    c.env.eventContext?.data?.sessionUser?.id ||
+    (c.env.eventContext?.data?.adminKeyValid ? "admin-key" : "");
   return forwardJson(
     await getStub(c.env).fetch(`https://do/internal/admin/users/${id}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, actorId }),
+    })
+  );
+});
+
+app.delete("/users/:id", async (c) => {
+  const id = encodeURIComponent(c.req.param("id"));
+  const actorId =
+    c.env.eventContext?.data?.sessionUser?.id ||
+    (c.env.eventContext?.data?.adminKeyValid ? "admin-key" : "");
+  return forwardJson(
+    await getStub(c.env).fetch(`https://do/internal/admin/users/${id}`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ actorId }),
     })
   );
 });

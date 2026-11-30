@@ -8,6 +8,7 @@ export function UserLogsPage({
   onRefresh,
   running = false,
   loading = false,
+  loadingDevices = false,
 }) {
   return (
     <div className="page">
@@ -17,7 +18,13 @@ export function UserLogsPage({
           <Icon name="refresh" size={12} /> Refresh
         </Button>
       </div>
-      <CommandLogs devices={devices} logs={logs} onCommand={onCommand} running={running} />
+      <CommandLogs
+        devices={devices}
+        logs={logs}
+        onCommand={onCommand}
+        running={running}
+        loading={loadingDevices}
+      />
     </div>
   );
 }

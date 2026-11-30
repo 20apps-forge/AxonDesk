@@ -1,0 +1,434 @@
+import crypto from "node:crypto";
+
+const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const HEARTBEAT_STALE_MS = 30_000;
+const MAX_TIMEOUT_MS = 30_000;
+
+function encodeWsFrame(opcode, payloadBuf) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf || "");
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x80 | opcode;
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function tryDecodeWsFrame(buffer) {
+  if (buffer.length < 2) return null;
+  const first = buffer[0];
+  const second = buffer[1];
+  const fin = (first & 0x80) !== 0;
+  const opcode = first & 0x0f;
+  const masked = (second & 0x80) !== 0;
+  let payloadLen = second & 0x7f;
+  let offset = 2;
+
+  if (payloadLen === 126) {
+    if (buffer.length < offset + 2) return null;
+    payloadLen = buffer.readUInt16BE(offset);
+    offset += 2;
+  } else if (payloadLen === 127) {
+    if (buffer.length < offset + 8) return null;
+    const bigLen = buffer.readBigUInt64BE(offset);
+    if (bigLen > BigInt(16 * 1024 * 1024)) {
+      throw new Error("WebSocket frame exceeds 16 MB limit.");
+    }
+    payloadLen = Number(bigLen);
+    offset += 8;
+  }
+
+  const maskLen = masked ? 4 : 0;
+  if (buffer.length < offset + maskLen + payloadLen) return null;
+
+  let payload = buffer.subarray(offset + maskLen, offset + maskLen + payloadLen);
+  if (masked) {
+    const mask = buffer.subarray(offset, offset + 4);
+    const unmasked = Buffer.allocUnsafe(payloadLen);
+    for (let i = 0; i < payloadLen; i++) {
+      unmasked[i] = payload[i] ^ mask[i & 3];
+    }
+    payload = unmasked;
+  }
+
+  return {
+    fin,
+    opcode,
+    payload,
+    bytesConsumed: offset + maskLen + payloadLen,
+  };
+}
+
+class NodeWsClient {
+  constructor(socket) {
+    this.socket = socket;
+    this.closed = false;
+    this.authenticated = false;
+    this.deviceId = "";
+    this.userId = "";
+    this._buffer = Buffer.alloc(0);
+    this._fragments = [];
+    this._fragmentOpcode = null;
+  }
+
+  sendJson(obj) {
+    if (this.closed || this.socket.destroyed) return false;
+    try {
+      const data = Buffer.from(JSON.stringify(obj), "utf8");
+      this.socket.write(encodeWsFrame(0x1, data));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      const reasonBuf = Buffer.from(String(reason || "").slice(0, 120), "utf8");
+      const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
+      payload.writeUInt16BE(code, 0);
+      reasonBuf.copy(payload, 2);
+      this.socket.write(encodeWsFrame(0x8, payload));
+    } catch {
+      /* ignore */
+    }
+    try {
+      this.socket.end();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function createAgentBroker(authDb) {
+  /** @type {Map<string, Set<NodeWsClient>>} */
+  const deviceSockets = new Map();
+  /** @type {Map<string, (res: any) => void>} */
+  const pending = new Map();
+
+  function getSockets(deviceId) {
+    return Array.from(deviceSockets.get(deviceId) || []);
+  }
+
+  function hasLiveSocket(deviceId) {
+    return getSockets(deviceId).some((c) => c.authenticated && !c.closed);
+  }
+
+  function addSocket(deviceId, client) {
+    let set = deviceSockets.get(deviceId);
+    if (!set) {
+      set = new Set();
+      deviceSockets.set(deviceId, set);
+    }
+    set.add(client);
+  }
+
+  function removeSocket(client) {
+    if (!client.deviceId) return;
+    const set = deviceSockets.get(client.deviceId);
+    if (set) {
+      set.delete(client);
+      if (set.size === 0) {
+        deviceSockets.delete(client.deviceId);
+        authDb.markDeviceDisconnected(client.deviceId);
+      }
+    }
+  }
+
+  function closeDeviceSockets(deviceId, code = 1000, reason = "Disconnected", controlFrame = null) {
+    for (const client of getSockets(deviceId)) {
+      if (controlFrame) client.sendJson(controlFrame);
+      client.close(code, reason);
+    }
+  }
+
+  function sendControlToDevice(deviceId, frame) {
+    let sent = 0;
+    for (const client of getSockets(deviceId)) {
+      if (client.authenticated && client.sendJson(frame)) sent += 1;
+    }
+    return sent;
+  }
+
+  function dispatchToAgent(deviceId, requestId, frame, timeoutMs = 15_000) {
+    const clients = getSockets(deviceId).filter((c) => c.authenticated && !c.closed);
+    const client = clients[clients.length - 1];
+    if (!client) {
+      return Promise.resolve({ ok: false, message: `Device '${deviceId}' is offline.` });
+    }
+
+    const bounded = Math.min(Math.max(Number(timeoutMs) || 15_000, 1000), MAX_TIMEOUT_MS + 3000);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        pending.delete(requestId);
+        clearTimeout(timer);
+        resolve(res);
+      };
+
+      pending.set(requestId, finish);
+
+      const timer = setTimeout(() => {
+        finish({
+          ok: false,
+          timedOut: true,
+          message: `Timed out waiting for device '${deviceId}' after ${Math.round(bounded / 1000)}s.`,
+        });
+      }, bounded);
+
+      const ok = client.sendJson(frame);
+      if (!ok) {
+        finish({ ok: false, message: "WebSocket send failed." });
+      }
+    });
+  }
+
+  function handleAgentMessage(client, rawText) {
+    let msg;
+    try {
+      msg = JSON.parse(rawText);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    const type = String(msg.type || "");
+
+    if (type === "auth") {
+      const deviceId = String(msg.device_id || msg.deviceId || client.deviceId || "").trim();
+      const token = String(msg.token || "").trim();
+      const check = authDb.verifyDeviceCredentials(deviceId, token);
+      if (!check.ok) {
+        client.sendJson({ type: "auth_failed", message: check.message });
+        client.close(1008, check.message);
+        return;
+      }
+
+      for (const existing of getSockets(deviceId)) {
+        if (existing !== client) {
+          existing.close(1000, "Superseded by new connection");
+        }
+      }
+
+      client.authenticated = true;
+      client.deviceId = deviceId;
+      client.userId = check.userId;
+      addSocket(deviceId, client);
+
+      authDb.markDeviceAuthenticated(deviceId, {
+        name: typeof msg.name === "string" && msg.name.trim() ? msg.name.trim() : null,
+        osInfo: typeof msg.os_info === "string" && msg.os_info.trim() ? msg.os_info.trim() : null,
+      });
+
+      const settings = authDb.readSettings();
+      client.sendJson({
+        type: "auth_ok",
+        device_id: deviceId,
+        paused: Boolean(check.paused),
+        guardrails: {
+          max_ram_percent: Number(settings.default_max_ram || 85),
+          max_cpu_percent: Number(settings.default_max_cpu || 90),
+          default_timeout_sec: Number(settings.default_timeout_sec || 15),
+        },
+      });
+      return;
+    }
+
+    if (!client.authenticated || !client.deviceId) {
+      client.sendJson({ type: "auth_failed", message: "Unauthenticated socket." });
+      client.close(1008, "Unauthenticated");
+      return;
+    }
+
+    if (type === "heartbeat") {
+      authDb.recordDeviceHeartbeat(client.deviceId, msg);
+      return;
+    }
+
+    if (type === "tool_response" || type === "result" || type === "file_chunk_ack") {
+      const requestId = String(msg.request_id || msg.requestId || msg.transfer_id || "");
+      if (!requestId) return;
+      const resolver = pending.get(requestId);
+      if (!resolver) return;
+
+      const ok = Boolean(msg.ok);
+      const errText =
+        typeof msg.error === "string" && msg.error
+          ? msg.error
+          : typeof msg.message === "string" && msg.message
+            ? msg.message
+            : ok
+              ? "Completed."
+              : "Tool execution failed.";
+
+      resolver({
+        ok,
+        message: ok
+          ? typeof msg.message === "string" && msg.message
+            ? msg.message
+            : "Completed."
+          : errText,
+        result: msg.result ?? (msg.output !== undefined ? { output: msg.output } : undefined),
+        error: ok ? null : errText,
+        output: typeof msg.output === "string" ? msg.output : undefined,
+      });
+    }
+  }
+
+  function attachToServer(httpServer) {
+    httpServer.on("upgrade", (req, socket) => {
+      let url;
+      try {
+        url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+      } catch {
+        socket.destroy();
+        return;
+      }
+
+      if (url.pathname !== "/ws/agent" && url.pathname !== "/ws") {
+        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const key = req.headers["sec-websocket-key"];
+      if (!key || String(req.headers.upgrade || "").toLowerCase() !== "websocket") {
+        socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const deviceId = (url.searchParams.get("device_id") || url.searchParams.get("deviceId") || "").trim();
+      const token = (url.searchParams.get("token") || "").trim();
+      if (!deviceId) {
+        const body = JSON.stringify({ ok: false, message: "Missing device_id query parameter." });
+        socket.write(
+          `HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+        );
+        socket.destroy();
+        return;
+      }
+
+      let preAuth = false;
+      let preUserId = "";
+      if (token) {
+        const check = authDb.verifyDeviceCredentials(deviceId, token);
+        if (!check.ok) {
+          const body = JSON.stringify({ ok: false, message: check.message });
+          const status = check.status || 401;
+          socket.write(
+            `HTTP/1.1 ${status} Unauthorized\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+          );
+          socket.destroy();
+          return;
+        }
+        preAuth = true;
+        preUserId = check.userId;
+      }
+
+      const accept = crypto
+        .createHash("sha1")
+        .update(`${key}${WS_MAGIC_GUID}`)
+        .digest("base64");
+
+      socket.write(
+        [
+          "HTTP/1.1 101 Switching Protocols",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Accept: ${accept}`,
+          "",
+          "",
+        ].join("\r\n")
+      );
+
+      const client = new NodeWsClient(socket);
+      client.deviceId = deviceId;
+      client.userId = preUserId;
+      client.authenticated = preAuth;
+
+      if (preAuth) {
+        for (const existing of getSockets(deviceId)) {
+          existing.close(1000, "Superseded by new connection");
+        }
+        addSocket(deviceId, client);
+        authDb.markDeviceAuthenticated(deviceId, {});
+      }
+
+      socket.on("data", (chunk) => {
+        client._buffer = Buffer.concat([client._buffer, chunk]);
+        try {
+          while (!client.closed) {
+            const frame = tryDecodeWsFrame(client._buffer);
+            if (!frame) break;
+            client._buffer = client._buffer.subarray(frame.bytesConsumed);
+
+            if (frame.opcode === 0x8) {
+              client.close(1000, "Normal closure");
+              break;
+            }
+            if (frame.opcode === 0x9) {
+              if (!client.closed && !socket.destroyed) {
+                socket.write(encodeWsFrame(0xA, frame.payload));
+              }
+              continue;
+            }
+            if (frame.opcode === 0xA) {
+              continue;
+            }
+            if (frame.opcode === 0x1 || frame.opcode === 0x2) {
+              client._fragmentOpcode = frame.opcode;
+              client._fragments = [frame.payload];
+            } else if (frame.opcode === 0x0 && client._fragmentOpcode !== null) {
+              client._fragments.push(frame.payload);
+            } else {
+              continue;
+            }
+
+            if (frame.fin) {
+              const full = Buffer.concat(client._fragments);
+              client._fragments = [];
+              client._fragmentOpcode = null;
+              handleAgentMessage(client, full.toString("utf8"));
+            }
+          }
+        } catch {
+          client.close(1009, "Frame error");
+        }
+      });
+
+      const cleanup = () => {
+        client.closed = true;
+        removeSocket(client);
+      };
+      socket.on("close", cleanup);
+      socket.on("error", cleanup);
+    });
+  }
+
+  return {
+    HEARTBEAT_STALE_MS,
+    getSockets,
+    hasLiveSocket,
+    closeDeviceSockets,
+    sendControlToDevice,
+    dispatchToAgent,
+    attachToServer,
+  };
+}
