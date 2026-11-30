@@ -22,8 +22,8 @@ AxonDesk is designed with security constraints built in:
 
 | Version | Supported |
 |---|---|
-| Latest release / `main` | ✅ |
-| Older releases | ❌ |
+| `main` branch (current development) | ✅ |
+| Tagged releases | Only the latest release |
 
 ## For AI agents
 

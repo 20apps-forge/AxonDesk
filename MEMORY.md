@@ -19,6 +19,7 @@ Persistent context for all agents working on this repo. Read `AGENTS.md`, `proje
 | Doc Freeze | `project/MISSION_AND_FEATURES.md` created (11-section A-to-Z spec); `README.md` rewritten for public release; `AGENTS.md` read-first rule + this file updated | ✅ Complete |
 | Doc Folders | `notes/` (dev-time plans/logs), `docs/` (user guides) created; `project/README.md` + `MANIFEST.md` added; AGENTS.md §3 mandates docs upkeep on every change | ✅ Complete |
 | GitHub Docs | Audited Vib Tools author master context; added LICENSE (MIT © Vib Tools), AUTHORS.md, CONTRIBUTING.md, CHANGELOG.md, SECURITY.md; rewrote README.md SEO-friendly with full A-Z feature list and author/contact block | ✅ Complete |
+| Doc Audit | Forensic markdown audit: removed keyword-stuffing/hype wording, fixed stale claims (AGENTS stack, SECURITY versions, Tailwind reference), added honest early-development status | ✅ Complete |
 | Phase 2+ | Worker runtime, agent runtime, UI data wiring | Pending |
 
 ## Locked UI rules (summary — full contract in `project/UI_DESIGN_SYSTEM.md`)

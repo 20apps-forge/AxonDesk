@@ -12,7 +12,7 @@
 ### Core Components
 
 1. **AxonDesk Edge Hub** (`hub/`) — Serverless MCP Server + Compact Multi-Device PWA Dashboard hosted on Cloudflare Workers & SQLite-backed Durable Objects.
-2. **AxonDesk Desktop Agent** (`agent/`) — Standalone lightweight Windows executable (`AxonDesk.exe`) compiled with Nuitka (~15–25 MB typical idle RAM).
+2. **AxonDesk Desktop Agent** (`agent/`) — Standalone lightweight Windows executable (`AxonDesk.exe`) compiled with Nuitka (target: ~15–25 MB typical idle RAM).
 
 ---
 
@@ -90,17 +90,15 @@
 1. **Deploy Hub:** Deploy `hub/` to Cloudflare Workers (Free plan) on a custom domain (e.g., `mcp.yourdomain.com`) with an `ADMIN_KEY`.
 2. **Register Device:** Log into the compact PWA Dashboard, click **Add Device** (e.g., `Home-PC`), and copy the generated `device_id`, `device_token`, and permanent MCP URL.
 3. **Run Agent on PC:** Place `config.json` next to `AxonDesk.exe` and launch it. The agent establishes an outbound `wss://` tunnel to Cloudflare, sends heartbeats every 10s, and auto-reconnects if Wi-Fi/internet drops.
-4. **Connect AI Client:** Paste `https://mcp.yourdomain.com/mcp/<device_id>?token=<device_token>` into ChatGPT (`Add custom MCP server` → `No authentication`) or Claude, and enable **Always Allow** for seamless automation.
+4. **Connect AI Client:** Paste `https://mcp.yourdomain.com/mcp/<device_id>?token=<device_token>` into ChatGPT (`Add custom MCP server` → `No authentication`) or Claude, and enable **Always Allow** for unattended automation.
 
 ---
 
 ## Section 9: Technology Stack
 
 - **Edge Backend:** Cloudflare Workers, SQLite-backed Durable Objects (WebSocket Hibernation), Hono, `@modelcontextprotocol/sdk` (`WebStandardStreamableHTTPServerTransport`), Zod, TypeScript.
-- **Compact Frontend PWA:** Vite, React, Tailwind CSS + central `globals.css` tokens (`"Segoe UI"` only, Light/Dark themes, zero box-shadows, max `4px` radius, History URL Router, `manifest.webmanifest` + `sw.js`).
+- **Compact Frontend PWA:** Vite, React, and a central `globals.css` token system (`"Segoe UI"` only, Light/Dark themes, zero box-shadows, max `4px` radius, History URL Router, `manifest.webmanifest` + `sw.js`). Styling is 100% component-driven — no Tailwind or per-page CSS.
 - **Desktop Agent:** Python 3.12, `websockets`, `psutil`, `asyncio`, `pystray` + `pillow`, compiled into a standalone single-file `.exe` using **Nuitka**.
-
-> Note: the current frontend uses the frozen custom `globals.css` token system (equivalent guarantees to Tailwind: single source of truth, zero page CSS). Tailwind is not required unless a later phase explicitly adopts it.
 
 ---
 

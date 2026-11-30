@@ -39,8 +39,10 @@ These rules are **mandatory and permanent**. Every generated file must comply. D
 - Always display the EXACT, unmodified success/warning/error message returned by the backend or desktop agent. Never mask errors with generic messages.
 
 ## 2. Stack & Structure
-- Frontend: React (Vite) in `hub/`. No backend business logic yet.
-- All new UI code goes under `hub/src/`.
+- Frontend: React (Vite) PWA in `hub/src/` — component-driven, zero page CSS.
+- Edge backend: Hono + TypeScript on Cloudflare Workers with SQLite Durable Object (`hub/worker/`).
+- Desktop agent: Python 3.12 + Nuitka → `AxonDesk.exe` (`agent/`).
+- Frozen contracts live in `project/` (`MISSION_AND_FEATURES.md`, `ARCHITECTURE.md`, `UI_DESIGN_SYSTEM.md`) — implement to spec, update docs with every change.
 
 ## 3. Documentation Folders (MANDATORY — git-tracked)
 

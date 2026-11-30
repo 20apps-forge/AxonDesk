@@ -1,15 +1,13 @@
 # AxonDesk
 
-> **AxonDesk is a free, open-source, ultra-lightweight MCP bridge that lets ChatGPT, Claude, Cursor, and other AI agents remotely control Windows desktops — powered by Cloudflare Edge and guarded by hardware circuit breakers.**
+> **AxonDesk is a free, open-source MCP bridge that lets ChatGPT, Claude, Cursor, and other AI agents run commands and manage files on Windows desktops — hosted on Cloudflare Edge with built-in hardware guardrails.**
 
-[![Cloudflare Workers](https://img.shields.io/badge/edge-Cloudflare%20Workers-f38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
-[![MCP](https://img.shields.io/badge/protocol-MCP-6b8afd)](https://modelcontextprotocol.io/)
-[![Platform](https://img.shields.io/badge/agent-Windows%20x64-0078d4?logo=windows&logoColor=white)](agent/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Status](https://img.shields.io/badge/status-early%20development-orange)](#what-is-axondesk)
+[![Platform](https://img.shields.io/badge/agent-Windows%20x64-0078d4?logo=windows&logoColor=white)](agent/)
+[![Edge](https://img.shields.io/badge/edge-Cloudflare%20Workers-f38020?logo=cloudflare&logoColor=white)](hub/wrangler.jsonc)
 
-AxonDesk connects modern AI models to your personal or work computers over a permanent, self-hostable MCP endpoint — no heavy local runtimes, no expiring quick tunnels, and no RAM/CPU spikes that freeze your PC.
-
-**Keywords:** MCP server, Model Context Protocol, remote desktop control, ChatGPT MCP, Claude MCP, Windows remote agent, Cloudflare Workers, Durable Objects, WebSocket, self-hosted automation, hardware circuit breaker, PWA dashboard, Nuitka, Python agent, developer tools, open source.
+AxonDesk connects AI assistants to your computers through a permanent, self-hostable Model Context Protocol (MCP) endpoint — no heavy local runtimes, no expiring quick tunnels, and no RAM/CPU spikes that can freeze your PC.
 
 ---
 
@@ -36,7 +34,9 @@ AxonDesk connects modern AI models to your personal or work computers over a per
 AxonDesk is a two-part system:
 
 1. **AxonDesk Edge Hub** (`hub/`) — a serverless MCP server and compact multi-device dashboard running on **Cloudflare Workers** with **SQLite-backed Durable Objects**. It exposes a permanent Streamable HTTP MCP URL and serves an installable React PWA.
-2. **AxonDesk Desktop Agent** (`agent/`) — a standalone, lightweight Windows executable (`AxonDesk.exe`, Python + Nuitka, ~15–25 MB idle RAM) that connects **outbound** over WebSocket, executes AI-requested tools under strict hardware guardrails, and auto-reconnects on network drops.
+2. **AxonDesk Desktop Agent** (`agent/`) — a standalone Windows executable (`AxonDesk.exe`, Python + Nuitka) designed for a small memory footprint that connects **outbound** over WebSocket, executes AI-requested tools under strict hardware guardrails, and auto-reconnects on network drops.
+
+> **Status:** Early development. The dashboard UI, worker, and agent scaffolds are in place and the wire protocol is frozen in `project/ARCHITECTURE.md`; runtime wiring is being implemented phase by phase. See `MEMORY.md` for current phase status.
 
 Together they let AI assistants act on real desktops: run commands, read/write files, list directories, and receive drag-and-drop file uploads — safely.
 
@@ -48,7 +48,7 @@ AxonDesk replaces that stack with:
 
 - **One native `.exe` agent** holding a persistent `wss://` connection to Cloudflare Edge.
 - **A 5-layer hardware guardrail** that keeps host PCs responsive under any AI workload.
-- **A permanent custom-domain MCP URL** — saved once in ChatGPT/Claude, always works.
+- **A stable custom-domain MCP URL** — saved once in ChatGPT/Claude, survives reconnects.
 - **A multi-device dashboard** to manage many PCs from one place, on desktop or mobile.
 
 ## Features
@@ -182,7 +182,7 @@ In the PWA dashboard: **Add Device** → copy the generated `device_id`, `device
 https://mcp.yourdomain.com/mcp/<device_id>?token=<device_token>
 ```
 
-Enable **Always Allow** for seamless automation.
+Enable **Always Allow** for unattended automation.
 
 ## Examples
 
