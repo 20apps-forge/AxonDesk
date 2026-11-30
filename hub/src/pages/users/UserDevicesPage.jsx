@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "../../router/AppRouter";
 import { DeviceList } from "../../components/sections/DeviceList";
-import { McpEndpoints } from "../../components/sections/McpEndpoints";
+import { McpEndpoints, UnifiedMcpCard } from "../../components/sections/McpEndpoints";
 import { Badge, Button, Card, Form, Icon, Input, Modal, Text } from "../../components/ui";
 import { toast } from "../../lib/toast";
 
@@ -15,8 +15,13 @@ const STATUS_TONE = {
 export function UserDevicesPage({
   devices = [],
   loading = false,
+  mcpHubUrl = "",
+  loadingMcpHub = false,
+  rotatingMcpHub = false,
+  onRotateMcpHub,
   onRefresh,
   onRegister,
+  onRenameDevice,
   onRotateToken,
   onTogglePause,
   onDelete,
@@ -27,9 +32,12 @@ export function UserDevicesPage({
 
   const [addOpen, setAddOpen] = useState(false);
   const [devId, setDevId] = useState("");
-  const [devName, setDevName] = useState("");
+  const [devNickname, setDevNickname] = useState("");
   const [busy, setBusy] = useState(false);
   const [issuedCreds, setIssuedCreds] = useState(null);
+  const [editingDetail, setEditingDetail] = useState(false);
+  const [detailDraft, setDetailDraft] = useState("");
+  const [savingDetail, setSavingDetail] = useState(false);
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const wsProto = origin.startsWith("https://") ? "wss://" : "ws://";
@@ -48,19 +56,26 @@ export function UserDevicesPage({
     if (!onRegister) return;
     setBusy(true);
     try {
-      const res = await onRegister({ id: devId.trim(), name: devName.trim() });
+      const cleanNick = devNickname.trim();
+      const res = await onRegister({
+        id: devId.trim(),
+        nickname: cleanNick,
+        name: cleanNick,
+      });
       toast.report({
         action: "device.register",
         status: res?.ok === false ? "error" : "ok",
         message: res?.message ?? "Device registered.",
       });
-      if (res?.ok && res.token && res.device) {
+      const issuedToken = res?.device_token || res?.token;
+      if (res?.ok && issuedToken && res.device) {
         setAddOpen(false);
         setDevId("");
-        setDevName("");
+        setDevNickname("");
         setIssuedCreds({
           deviceId: res.device.id,
-          token: res.token,
+          nickname: res.device.nickname || res.device.name || cleanNick,
+          token: issuedToken,
         });
       }
     } finally {
@@ -74,7 +89,12 @@ export function UserDevicesPage({
     try {
       const res = await onRotateToken(deviceId);
       if (res?.ok && res.token) {
-        setIssuedCreds({ deviceId, token: res.token });
+        const target = devices.find((d) => d.id === deviceId);
+        setIssuedCreds({
+          deviceId,
+          nickname: target?.nickname || target?.name || deviceId,
+          token: res.token,
+        });
       }
       return res;
     } finally {
@@ -86,7 +106,7 @@ export function UserDevicesPage({
     <Modal
       open={!!issuedCreds}
       onClose={() => setIssuedCreds(null)}
-      title={`Agent credentials: ${issuedCreds?.deviceId || ""}`}
+      title={`Agent credentials: ${issuedCreds?.nickname || issuedCreds?.deviceId || ""}`}
       footer={
         <Button size="sm" variant="primary" onClick={() => setIssuedCreds(null)}>
           Done
@@ -95,13 +115,15 @@ export function UserDevicesPage({
     >
       {issuedCreds && (
         <div className="grid">
+          <Text as="span" variant="label">Nickname</Text>
+          <Text as="span" variant="body">{issuedCreds.nickname || issuedCreds.deviceId}</Text>
           <Text as="span" variant="label">Device ID</Text>
           <Text as="span" variant="mono">{issuedCreds.deviceId}</Text>
           <Text as="span" variant="label">Device token</Text>
           <pre className="mono-pre">{issuedCreds.token}</pre>
           <Text as="span" variant="label">Agent WSS URL</Text>
           <pre className="mono-pre">{`${wsProto}${host}/ws/agent`}</pre>
-          <Text as="span" variant="label">MCP HTTP URL</Text>
+          <Text as="span" variant="label">Direct Device MCP URL</Text>
           <pre className="mono-pre">{`${origin}/mcp/${encodeURIComponent(issuedCreds.deviceId)}`}</pre>
           <div className="table-actions">
             <Button
@@ -111,15 +133,15 @@ export function UserDevicesPage({
             >
               <Icon name="copy" size={12} /> Copy token
             </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() =>
-                copyText(`${origin}/mcp/${encodeURIComponent(issuedCreds.deviceId)}`, "MCP URL")
-              }
-            >
-              <Icon name="copy" size={12} /> Copy MCP URL
-            </Button>
+            {mcpHubUrl && (
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => copyText(mcpHubUrl, "Unified MCP URL")}
+              >
+                <Icon name="copy" size={12} /> Copy Unified MCP URL
+              </Button>
+            )}
           </div>
         </div>
       )}
@@ -148,9 +170,47 @@ export function UserDevicesPage({
       );
     }
 
+    const displayNickname = device.nickname || device.name || device.id;
     const mcpUrl = `${origin}/mcp/${encodeURIComponent(device.id)}`;
     const cpu = typeof device.cpu_percent === "number" ? `${device.cpu_percent.toFixed(1)}%` : "—";
     const ram = typeof device.ram_percent === "number" ? `${device.ram_percent.toFixed(1)}%` : "—";
+
+    const startDetailEdit = () => {
+      setDetailDraft(displayNickname);
+      setEditingDetail(true);
+    };
+
+    const cancelDetailEdit = () => {
+      setEditingDetail(false);
+      setDetailDraft("");
+    };
+
+    const saveDetailEdit = async () => {
+      if (!onRenameDevice || savingDetail) return;
+      setSavingDetail(true);
+      try {
+        const res = await onRenameDevice(device.id, detailDraft);
+        const savedNickname = res?.device?.nickname || detailDraft.trim();
+        toast.report({
+          action: "device.nickname",
+          deviceId: device.id,
+          status: res?.ok === false ? "error" : "ok",
+          message:
+            res?.message ||
+            (res?.ok === false
+              ? "Failed to update nickname."
+              : `Nickname saved: "${savedNickname}"`),
+        });
+        if (res?.ok !== false) {
+          setEditingDetail(false);
+          setDetailDraft("");
+        }
+      } catch (err) {
+        toast.error(err?.message ?? String(err));
+      } finally {
+        setSavingDetail(false);
+      }
+    };
 
     const handleDetailPause = async () => {
       if (busy) return;
@@ -203,7 +263,58 @@ export function UserDevicesPage({
             <Link to="/users/devices" className="btn btn--ghost btn--sm">
               Devices
             </Link>
-            <Text as="h1" variant="h1">{device.name || device.id}</Text>
+            {editingDetail ? (
+              <div className="inline-edit">
+                <Input
+                  size="sm"
+                  className="inline-edit__input"
+                  value={detailDraft}
+                  aria-label="Edit device nickname"
+                  onChange={(e) => setDetailDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      saveDetailEdit();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelDetailEdit();
+                    }
+                  }}
+                  autoFocus
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={savingDetail}
+                  disabled={savingDetail}
+                  onClick={saveDetailEdit}
+                >
+                  Save
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={savingDetail}
+                  onClick={cancelDetailEdit}
+                >
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <>
+                <Text as="h1" variant="h1">{displayNickname}</Text>
+                {onRenameDevice && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label="Edit device nickname"
+                    onClick={startDetailEdit}
+                  >
+                    <Icon name="edit" size={12} /> Edit
+                  </Button>
+                )}
+              </>
+            )}
             <Badge tone={STATUS_TONE[device.status] || "neutral"}>{device.status}</Badge>
           </div>
           <div className="table-actions">
@@ -240,7 +351,7 @@ export function UserDevicesPage({
         </div>
 
         <Card
-          title="MCP endpoint"
+          title="Direct Device MCP Endpoint"
           padding="sm"
           actions={
             <Button size="sm" variant="secondary" onClick={() => copyText(mcpUrl, "MCP URL")}>
@@ -277,10 +388,18 @@ export function UserDevicesPage({
         </div>
       </div>
 
+      <UnifiedMcpCard
+        mcpUrl={mcpHubUrl}
+        loading={loadingMcpHub}
+        rotating={rotatingMcpHub}
+        onRotate={onRotateMcpHub}
+      />
+
       <DeviceList
         devices={devices}
         loading={loading}
         basePath="/users/devices"
+        onRename={onRenameDevice}
         onTogglePause={onTogglePause}
         onRotateToken={handleRotate}
         onDelete={onDelete}
@@ -289,11 +408,11 @@ export function UserDevicesPage({
       <Modal open={addOpen} onClose={() => setAddOpen(false)} title="Register device">
         <Form onSubmit={handleCreate}>
           <Input
-            label="Name"
+            label="Device Nickname"
             size="sm"
-            value={devName}
-            onChange={(e) => setDevName(e.target.value)}
-            placeholder="Office-PC"
+            value={devNickname}
+            onChange={(e) => setDevNickname(e.target.value)}
+            placeholder="e.g., Home-PC or Office-Laptop"
             required
           />
           <Input

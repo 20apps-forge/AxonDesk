@@ -17,14 +17,16 @@ ChatGPT / Claude ──MCP (Streamable HTTP)──> Cloudflare Worker ──WSS�
 
 ```sql
 CREATE TABLE users (
-  id            TEXT PRIMARY KEY,
-  name          TEXT NOT NULL,
-  email         TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
-  role          TEXT NOT NULL DEFAULT 'user',      -- user | admin
-  status        TEXT NOT NULL DEFAULT 'active',    -- active | suspended
-  max_devices   INTEGER NOT NULL DEFAULT 5,
-  created_at    TEXT NOT NULL
+  id             TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  email          TEXT NOT NULL UNIQUE,
+  password_hash  TEXT NOT NULL,
+  role           TEXT NOT NULL DEFAULT 'user',      -- user | admin
+  status         TEXT NOT NULL DEFAULT 'active',    -- active | suspended
+  max_devices    INTEGER NOT NULL DEFAULT 5,
+  mcp_token_hash TEXT,                              -- SHA-256 hash of personal Unified Hub MCP token
+  mcp_token_enc  TEXT,                              -- AES-256-GCM encrypted token for user retrieval
+  created_at     TEXT NOT NULL
 );
 
 CREATE TABLE sessions (
@@ -39,6 +41,7 @@ CREATE TABLE devices (
   id           TEXT PRIMARY KEY,
   user_id      TEXT NOT NULL DEFAULT '',
   name         TEXT,
+  nickname     TEXT NOT NULL,                       -- 2–32 chars [a-zA-Z0-9 _-], unique per user (case-insensitive)
   token_hash   TEXT NOT NULL,
   status       TEXT NOT NULL DEFAULT 'offline',   -- online | degraded | offline | paused
   os_info      TEXT,
@@ -52,15 +55,17 @@ CREATE TABLE devices (
 );
 
 CREATE TABLE command_logs (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id       TEXT NOT NULL DEFAULT '',
-  device_id     TEXT NOT NULL,
-  tool_name     TEXT NOT NULL,
-  summary       TEXT,
-  status        TEXT NOT NULL,                    -- ok | error | timeout | rejected
-  duration_ms   INTEGER,
-  error_message TEXT,
-  created_at    TEXT NOT NULL
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id         TEXT NOT NULL DEFAULT '',
+  device_id       TEXT NOT NULL,
+  device_nickname TEXT,
+  tool_name       TEXT NOT NULL,
+  summary         TEXT,
+  status          TEXT NOT NULL,                    -- ok | error | timeout | rejected
+  duration_ms     INTEGER,
+  error_message   TEXT,
+  output          TEXT,
+  created_at      TEXT NOT NULL
 );
 
 CREATE TABLE system_settings (
@@ -114,24 +119,37 @@ Updates `devices` telemetry columns + `last_seen`. Missed 3 heartbeats (30s) →
 ```
 Final chunk flagged with `seq == total - 1`; hub/agent ACKs per chunk. SHA-256 verified at completion.
 
-## 4. MCP Endpoints — `/mcp/:deviceId`
+## 4. MCP Endpoints — `/mcp/hub` (Unified) & `/mcp/:deviceId` (Per-Device)
 
+### 4.1 Unified Multi-Device Hub — `/mcp/hub`
+- Transport: **Streamable HTTP** (JSON-RPC 2.0 over POST).
+- Auth: `?token=<user_mcp_token>` query param OR `Authorization: Bearer <user_mcp_token>` header. Validated against `users.mcp_token_hash` (managed via `GET /api/users/mcp-hub` and `POST /api/users/mcp-hub/rotate`).
+- Live Context Injection: `initialize` returns `instructions` listing the user's live device nicknames and statuses so AI clients know exact target names immediately.
+- Device Resolution (`resolveUserDevice`):
+  - Omitted `device`: auto-selects when the user has exactly 1 online unpaused device; otherwise returns `DeviceRequired`.
+  - Provided `device`: matches `nickname` case-insensitively first (exact, then space/hyphen/underscore normalized), then falls back to `device_id`. Returns `DeviceNotFound` or `DeviceUnavailable` verbatim when unresolved/offline/paused.
+- Device Management API:
+  - `POST /api/users/devices` accepts `{ nickname, id? }` (enforces 2–32 chars `[a-zA-Z0-9 _-]` and case-insensitive per-user uniqueness → HTTP `409` `NicknameConflict: Device nickname "<nickname>" is already in use.`).
+  - `PATCH /api/users/devices/:id` updates `{ nickname?, paused? }` with the same validation and uniqueness rules.
+
+### 4.2 Per-Device Endpoint — `/mcp/:deviceId`
 - Transport: **Streamable HTTP** (JSON-RPC 2.0 over POST; SSE optional).
 - Auth: `?token=<device_token>` query param OR `Authorization: Bearer <device_token>` header. Validated against `devices.token_hash`.
 - Standard methods: `initialize`, `tools/list`, `tools/call`, `ping`.
 
 ### Tools
 
-| Tool | Args | Result |
+| Tool | Args (`/mcp/hub` adds optional `device?`) | Result |
 |---|---|---|
-| `get_system_info` | — | `{ os_info, cpu_percent, ram_percent, ram_used_mb, ram_total_mb, agent_state }` |
-| `execute_command` | `{ command, timeout_sec? }` | `{ stdout, stderr, exit_code }` |
-| `read_file` | `{ path }` | `{ content, size, truncated }` |
-| `write_file` | `{ path, content_base64 }` | `{ bytes_written }` |
-| `list_directory` | `{ path }` | `{ entries: [{ name, type, size }] }` |
-| `delete_path` | `{ path }` | `{ deleted: true }` |
+| `list_devices` (`/mcp/hub` only) | — | `{ ok, count, devices: [{ id, nickname, status, paused, os_info, cpu_percent, ram_percent, last_seen }] }` |
+| `get_system_info` | `{ device? }` | `{ os_info, cpu_percent, ram_percent, ram_used_mb, ram_total_mb, agent_state }` |
+| `execute_command` | `{ device?, command, timeout_sec? }` | `{ stdout, stderr, exit_code }` |
+| `read_file` | `{ device?, path, offset?, max_lines? }` | `{ content, size, truncated }` |
+| `write_file` | `{ device?, path, content?, content_base64?, mode? }` | `{ bytes_written }` |
+| `list_directory` | `{ device?, path }` | `{ entries: [{ name, type, size }] }` |
+| `delete_path` | `{ device?, path }` | `{ deleted: true }` |
 
-Every `tools/call` result is `{ ok, message, data? }` where `message` is the exact agent/hub response.
+Every `tools/call` result is `{ ok, device?, device_id?, message, data? }` where `message` is the exact agent/hub response.
 
 ## 5. Five-Layer Hardware Guardrails (agent-side, mandatory)
 

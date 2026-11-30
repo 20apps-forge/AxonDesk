@@ -10,6 +10,7 @@
 
 export interface Env {
   HUB_DO: DurableObjectNamespace;
+  MCP_TOKEN_SECRET?: string;
 }
 
 export interface UserRow {
@@ -20,6 +21,8 @@ export interface UserRow {
   role: "user" | "admin";
   status: "active" | "suspended";
   max_devices: number;
+  mcp_token_hash: string | null;
+  mcp_token_enc: string | null;
   created_at: string;
 }
 
@@ -47,6 +50,7 @@ export interface DeviceRow {
   id: string;
   user_id: string;
   name: string | null;
+  nickname: string;
   token_hash: string;
   status: string;
   os_info: string | null;
@@ -63,7 +67,8 @@ export interface PublicDevice {
   id: string;
   user_id: string;
   owner_email?: string;
-  name: string | null;
+  nickname: string;
+  name: string;
   hostname: string;
   status: string;
   os: string | null;
@@ -82,6 +87,7 @@ export interface CommandLogRow {
   id: number;
   user_id: string;
   device_id: string;
+  device_nickname: string | null;
   tool_name: string;
   summary: string | null;
   status: string;
@@ -173,6 +179,79 @@ function randomHex(byteLength = 24): string {
   return bytesToHex(bytes);
 }
 
+const NICKNAME_PATTERN = /^[a-zA-Z0-9 _-]{2,32}$/;
+
+function validateDeviceNickname(
+  raw: unknown
+): { ok: true; value: string } | { ok: false; message: string } {
+  const clean = String(raw ?? "").trim();
+  if (!clean) {
+    return {
+      ok: false,
+      message: "Device nickname is required (2–32 characters: letters, numbers, spaces, _ or -).",
+    };
+  }
+  if (clean.length < 2 || clean.length > 32) {
+    return {
+      ok: false,
+      message: "Device nickname must be between 2 and 32 characters.",
+    };
+  }
+  if (!NICKNAME_PATTERN.test(clean)) {
+    return {
+      ok: false,
+      message: "Device nickname may only contain letters, numbers, spaces, underscores, and hyphens.",
+    };
+  }
+  return { ok: true, value: clean };
+}
+
+function normalizeNicknameKey(value: string): string {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, "");
+}
+
+function formatAvailableDevices(devices: PublicDevice[]): string {
+  if (!devices.length) return "none";
+  return devices
+    .map((d) => `${d.nickname || d.name || d.id} (${d.paused ? "paused" : d.status || "offline"})`)
+    .join(", ");
+}
+
+async function importAesKeyFromSecret(secret: string): Promise<CryptoKey> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
+  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function encryptMcpToken(plainToken: string, secret: string): Promise<string> {
+  const key = await importAesKeyFromSecret(secret);
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(plainToken)
+  );
+  return `v1:${bytesToHex(iv)}:${bytesToHex(new Uint8Array(ciphertext))}`;
+}
+
+async function decryptMcpToken(encoded: string, secret: string): Promise<string | null> {
+  if (!encoded || !encoded.startsWith("v1:")) return null;
+  const parts = encoded.split(":");
+  if (parts.length !== 3) return null;
+  try {
+    const key = await importAesKeyFromSecret(secret);
+    const iv = hexToBytes(parts[1]);
+    const data = hexToBytes(parts[2]);
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, data);
+    return new TextDecoder().decode(plain);
+  } catch {
+    return null;
+  }
+}
+
 async function hashPassword(password: string): Promise<string> {
   const salt = new Uint8Array(16);
   crypto.getRandomValues(salt);
@@ -245,12 +324,15 @@ function toPublicDevice(
     }
   }
 
+  const nickname = (row.nickname || row.name || row.id).trim();
+
   return {
     id: row.id,
     user_id: row.user_id,
     ...(ownerEmail ? { owner_email: ownerEmail } : {}),
-    name: row.name || row.id,
-    hostname: row.name || row.id,
+    nickname,
+    name: nickname,
+    hostname: row.name || nickname,
     status: effectiveStatus,
     os: row.os_info,
     os_info: row.os_info,
@@ -278,14 +360,16 @@ export class AxonHubDO {
     this.ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS users (
-          id            TEXT PRIMARY KEY,
-          name          TEXT NOT NULL,
-          email         TEXT UNIQUE NOT NULL,
-          password_hash TEXT NOT NULL,
-          role          TEXT NOT NULL DEFAULT 'user',
-          status        TEXT NOT NULL DEFAULT 'active',
-          max_devices   INTEGER NOT NULL DEFAULT 5,
-          created_at    TEXT NOT NULL
+          id             TEXT PRIMARY KEY,
+          name           TEXT NOT NULL,
+          email          TEXT UNIQUE NOT NULL,
+          password_hash  TEXT NOT NULL,
+          role           TEXT NOT NULL DEFAULT 'user',
+          status         TEXT NOT NULL DEFAULT 'active',
+          max_devices    INTEGER NOT NULL DEFAULT 5,
+          mcp_token_hash TEXT,
+          mcp_token_enc  TEXT,
+          created_at     TEXT NOT NULL
         )
       `);
 
@@ -304,6 +388,7 @@ export class AxonHubDO {
           id           TEXT PRIMARY KEY,
           user_id      TEXT NOT NULL DEFAULT 'system',
           name         TEXT,
+          nickname     TEXT NOT NULL DEFAULT '',
           token_hash   TEXT NOT NULL,
           status       TEXT NOT NULL DEFAULT 'offline',
           os_info      TEXT,
@@ -319,16 +404,17 @@ export class AxonHubDO {
 
       this.ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS command_logs (
-          id            INTEGER PRIMARY KEY AUTOINCREMENT,
-          user_id       TEXT NOT NULL DEFAULT 'system',
-          device_id     TEXT NOT NULL,
-          tool_name     TEXT NOT NULL,
-          summary       TEXT,
-          status        TEXT NOT NULL,
-          duration_ms   INTEGER,
-          error_message TEXT,
-          output        TEXT,
-          created_at    TEXT NOT NULL
+          id              INTEGER PRIMARY KEY AUTOINCREMENT,
+          user_id         TEXT NOT NULL DEFAULT 'system',
+          device_id       TEXT NOT NULL,
+          device_nickname TEXT,
+          tool_name       TEXT NOT NULL,
+          summary         TEXT,
+          status          TEXT NOT NULL,
+          duration_ms     INTEGER,
+          error_message   TEXT,
+          output          TEXT,
+          created_at      TEXT NOT NULL
         )
       `);
 
@@ -341,8 +427,12 @@ export class AxonHubDO {
 
       // Safe column upgrades if migrating from an earlier table version
       for (const alter of [
+        `ALTER TABLE users ADD COLUMN mcp_token_hash TEXT`,
+        `ALTER TABLE users ADD COLUMN mcp_token_enc TEXT`,
         `ALTER TABLE devices ADD COLUMN user_id TEXT NOT NULL DEFAULT 'system'`,
+        `ALTER TABLE devices ADD COLUMN nickname TEXT NOT NULL DEFAULT ''`,
         `ALTER TABLE command_logs ADD COLUMN user_id TEXT NOT NULL DEFAULT 'system'`,
+        `ALTER TABLE command_logs ADD COLUMN device_nickname TEXT`,
       ]) {
         try {
           this.ctx.storage.sql.exec(alter);
@@ -350,6 +440,19 @@ export class AxonHubDO {
           /* column already exists */
         }
       }
+
+      this.ctx.storage.sql.exec(
+        `UPDATE devices
+         SET nickname = COALESCE(NULLIF(TRIM(name), ''), id)
+         WHERE TRIM(COALESCE(nickname, '')) = ''`
+      );
+
+      this.ctx.storage.sql.exec(
+        `CREATE INDEX IF NOT EXISTS idx_users_mcp_token_hash ON users(mcp_token_hash)`
+      );
+      this.ctx.storage.sql.exec(
+        `CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id)`
+      );
 
       const logCols = this.ctx.storage.sql
         .exec<{ name: string }>(`PRAGMA table_info(command_logs)`)
@@ -399,6 +502,10 @@ export class AxonHubDO {
         const check = await this.verifyMcpAccess(body.deviceId || "", body.token || "");
         return Response.json(check, { status: check.ok ? 200 : check.status || 401 });
       }
+      if (path === "/internal/verify-mcp-hub" && request.method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as { token?: string };
+        return await this.handleVerifyMcpHub(body.token || "");
+      }
 
       // --- Auth & Initial Setup Routes ---
       if (path === "/internal/auth/setup-status" && request.method === "GET") {
@@ -431,6 +538,16 @@ export class AxonHubDO {
         return await this.handleUpdateProfile(await request.json().catch(() => ({})));
       }
 
+      // --- User-Scoped MCP Hub Token Routes ---
+      if (path === "/internal/users/mcp-hub" && request.method === "GET") {
+        const userId = url.searchParams.get("userId") || "";
+        return await this.handleUserGetMcpHub(userId);
+      }
+      if (path === "/internal/users/mcp-hub/rotate" && request.method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as { userId?: string };
+        return await this.handleUserRotateMcpHub(body.userId || "");
+      }
+
       // --- User-Scoped Device / File / Log / Tool Routes ---
       if (path === "/internal/users/devices" && request.method === "GET") {
         const userId = url.searchParams.get("userId") || "";
@@ -445,6 +562,14 @@ export class AxonHubDO {
         const deviceId = decodeURIComponent(userDeviceMatch[1]);
         const userId = url.searchParams.get("userId") || "";
         if (request.method === "GET") return this.handleUserGetDevice(userId, deviceId);
+        if (request.method === "PATCH") {
+          const body = (await request.json().catch(() => ({}))) as {
+            userId?: string;
+            nickname?: string;
+            paused?: boolean;
+          };
+          return this.handleUserUpdateDevice(body.userId || userId, deviceId, body);
+        }
         if (request.method === "DELETE") return this.handleUserDeleteDevice(userId, deviceId);
       }
 
@@ -470,6 +595,16 @@ export class AxonHubDO {
         const deviceId = url.searchParams.get("deviceId") || "";
         const limit = this.parseLimit(url.searchParams.get("limit"));
         return this.handleUserListLogs(userId, deviceId, limit);
+      }
+
+      if (path === "/internal/users/hub-tool" && request.method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          userId?: string;
+          device?: string;
+          tool?: string;
+          args?: Record<string, unknown>;
+        };
+        return await this.handleHubToolCall(body);
       }
 
       if (path === "/internal/users/tool" && request.method === "POST") {
@@ -678,10 +813,12 @@ export class AxonHubDO {
         `UPDATE devices
          SET status = ?,
              name = COALESCE(?, name),
+             nickname = CASE WHEN TRIM(COALESCE(nickname, '')) = '' THEN COALESCE(?, name, id) ELSE nickname END,
              os_info = COALESCE(?, os_info),
              last_seen = ?
          WHERE id = ?`,
         nextStatus,
+        name,
         name,
         osInfo,
         now,
@@ -977,6 +1114,189 @@ export class AxonHubDO {
     return check;
   }
 
+  private async getMcpEncryptionSecret(): Promise<string> {
+    if (this.env.MCP_TOKEN_SECRET && this.env.MCP_TOKEN_SECRET.trim()) {
+      return this.env.MCP_TOKEN_SECRET.trim();
+    }
+    const existing = await this.ctx.storage.get<string>("mcp_token_enc_secret");
+    if (existing) return existing;
+    const generated = randomHex(32);
+    await this.ctx.storage.put("mcp_token_enc_secret", generated);
+    return generated;
+  }
+
+  private async ensureUserMcpToken(
+    userId: string,
+    forceRotate = false
+  ): Promise<{ ok: true; token: string } | { ok: false; status: number; message: string }> {
+    const user = this.findUserById(userId);
+    if (!user) {
+      return { ok: false, status: 404, message: "User account not found." };
+    }
+    if (user.status !== "active") {
+      return { ok: false, status: 403, message: "User account is suspended." };
+    }
+
+    const secret = await this.getMcpEncryptionSecret();
+    if (!forceRotate && user.mcp_token_hash && user.mcp_token_enc) {
+      const decrypted = await decryptMcpToken(user.mcp_token_enc, secret);
+      if (decrypted && timingSafeEqualHex(await sha256Hex(decrypted), user.mcp_token_hash)) {
+        return { ok: true, token: decrypted };
+      }
+    }
+
+    const token = `axm_${randomHex(24)}`;
+    const tokenHash = await sha256Hex(token);
+    const tokenEnc = await encryptMcpToken(token, secret);
+    this.ctx.storage.sql.exec(
+      `UPDATE users SET mcp_token_hash = ?, mcp_token_enc = ? WHERE id = ?`,
+      tokenHash,
+      tokenEnc,
+      userId
+    );
+    return { ok: true, token };
+  }
+
+  private async handleUserGetMcpHub(userId: string): Promise<Response> {
+    const res = await this.ensureUserMcpToken(userId, false);
+    if (!res.ok) {
+      return Response.json({ ok: false, message: res.message }, { status: res.status });
+    }
+    return Response.json({
+      ok: true,
+      message: "Unified MCP hub endpoint loaded.",
+      token: res.token,
+      path: `/mcp/hub?token=${encodeURIComponent(res.token)}`,
+    });
+  }
+
+  private async handleUserRotateMcpHub(userId: string): Promise<Response> {
+    const res = await this.ensureUserMcpToken(userId, true);
+    if (!res.ok) {
+      return Response.json({ ok: false, message: res.message }, { status: res.status });
+    }
+    return Response.json({
+      ok: true,
+      message: "Unified MCP hub token rotated.",
+      token: res.token,
+      path: `/mcp/hub?token=${encodeURIComponent(res.token)}`,
+    });
+  }
+
+  private async handleVerifyMcpHub(token: string): Promise<Response> {
+    const clean = String(token || "").trim();
+    if (!clean) {
+      return Response.json(
+        { ok: false, message: "Unified MCP hub token (?token= or Bearer) is required." },
+        { status: 401 }
+      );
+    }
+    const hash = await sha256Hex(clean);
+    const rows = this.ctx.storage.sql
+      .exec<UserRow>(`SELECT * FROM users WHERE mcp_token_hash = ? LIMIT 1`, hash)
+      .toArray();
+    const user = rows[0];
+    if (!user || !user.mcp_token_hash || !timingSafeEqualHex(hash, user.mcp_token_hash)) {
+      return Response.json(
+        { ok: false, message: "Invalid unified MCP hub token." },
+        { status: 401 }
+      );
+    }
+    if (user.status !== "active") {
+      return Response.json(
+        { ok: false, message: "Account is suspended." },
+        { status: 403 }
+      );
+    }
+    const devices = this.getUserPublicDevices(user.id);
+    return Response.json({
+      ok: true,
+      message: "Unified MCP token valid.",
+      userId: user.id,
+      userEmail: user.email,
+      devices,
+    });
+  }
+
+  private getUserPublicDevices(userId: string): PublicDevice[] {
+    const rows = this.ctx.storage.sql
+      .exec<DeviceRow>(
+        `SELECT * FROM devices WHERE user_id = ? ORDER BY COALESCE(last_seen, created_at) DESC`,
+        userId
+      )
+      .toArray();
+    return rows.map((row) => toPublicDevice(row, this.isDeviceLiveOnline(row)));
+  }
+
+  private resolveUserDevice(userId: string, target?: string): PublicDevice {
+    const devices = this.getUserPublicDevices(userId);
+    const formattedList = formatAvailableDevices(devices);
+    const raw = typeof target === "string" ? target.trim() : "";
+
+    if (!raw) {
+      const online = devices.filter((d) => !d.paused && d.status === "online");
+      if (online.length === 1) {
+        return online[0];
+      }
+      throw new Error(
+        `DeviceRequired: Specify a device nickname. Available devices: ${formattedList}.`
+      );
+    }
+
+    const lower = raw.toLowerCase();
+    const normalized = normalizeNicknameKey(raw);
+
+    let matched = devices.find((d) => d.nickname.trim().toLowerCase() === lower);
+    if (!matched && normalized) {
+      matched = devices.find((d) => normalizeNicknameKey(d.nickname) === normalized);
+    }
+    if (!matched) {
+      matched = devices.find((d) => d.id === raw || d.id.toLowerCase() === lower);
+    }
+
+    if (!matched) {
+      throw new Error(
+        `DeviceNotFound: No device matched "${raw}". Available devices: ${formattedList}.`
+      );
+    }
+
+    if (matched.paused || matched.status !== "online") {
+      throw new Error(
+        `DeviceUnavailable: "${matched.nickname}" is currently ${matched.paused ? "paused" : "offline"}.`
+      );
+    }
+
+    return matched;
+  }
+
+  private findDuplicateNickname(
+    userId: string,
+    nickname: string,
+    excludeDeviceId = ""
+  ): { id: string } | null {
+    const rows = excludeDeviceId
+      ? this.ctx.storage.sql
+          .exec<{ id: string }>(
+            `SELECT id FROM devices
+             WHERE user_id = ? AND LOWER(TRIM(nickname)) = LOWER(TRIM(?)) AND id != ?
+             LIMIT 1`,
+            userId,
+            nickname,
+            excludeDeviceId
+          )
+          .toArray()
+      : this.ctx.storage.sql
+          .exec<{ id: string }>(
+            `SELECT id FROM devices
+             WHERE user_id = ? AND LOWER(TRIM(nickname)) = LOWER(TRIM(?))
+             LIMIT 1`,
+            userId,
+            nickname
+          )
+          .toArray();
+    return rows[0] ?? null;
+  }
+
   private writeLog(
     userId: string,
     deviceId: string,
@@ -985,13 +1305,20 @@ export class AxonHubDO {
     status: "ok" | "error" | "timeout" | "rejected",
     durationMs: number,
     errorMessage: string | null,
-    output: string | null = null
+    output: string | null = null,
+    deviceNickname: string | null = null
   ): void {
+    const resolvedNickname =
+      deviceNickname ||
+      this.findDevice(deviceId)?.nickname ||
+      this.findDevice(deviceId)?.name ||
+      deviceId;
     this.ctx.storage.sql.exec(
-      `INSERT INTO command_logs (user_id, device_id, tool_name, summary, status, duration_ms, error_message, output, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO command_logs (user_id, device_id, device_nickname, tool_name, summary, status, duration_ms, error_message, output, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       userId,
       deviceId,
+      resolvedNickname,
       toolName,
       summary,
       status,
@@ -1488,15 +1815,7 @@ export class AxonHubDO {
   // ---------------------------------------------------------------------------
 
   private handleUserListDevices(userId: string): Response {
-    const rows = this.ctx.storage.sql
-      .exec<DeviceRow>(
-        `SELECT * FROM devices WHERE user_id = ? ORDER BY COALESCE(last_seen, created_at) DESC`,
-        userId
-      )
-      .toArray();
-    const devices = rows.map((row) =>
-      toPublicDevice(row, this.isDeviceLiveOnline(row))
-    );
+    const devices = this.getUserPublicDevices(userId);
     return Response.json({
       ok: true,
       message: `${devices.length} device(s) loaded.`,
@@ -1508,6 +1827,7 @@ export class AxonHubDO {
     userId?: string;
     id?: string;
     name?: string;
+    nickname?: string;
   }): Promise<Response> {
     const userId = String(body.userId || "").trim();
     const user = this.findUserById(userId);
@@ -1543,17 +1863,40 @@ export class AxonHubDO {
       );
     }
 
+    const rawNickname =
+      typeof body.nickname === "string" && body.nickname.trim()
+        ? body.nickname
+        : typeof body.name === "string" && body.name.trim()
+          ? body.name
+          : id;
+    const nickCheck = validateDeviceNickname(rawNickname);
+    if (!nickCheck.ok) {
+      return Response.json({ ok: false, message: nickCheck.message }, { status: 400 });
+    }
+    const nickname = nickCheck.value;
+
+    if (this.findDuplicateNickname(userId, nickname)) {
+      return Response.json(
+        {
+          ok: false,
+          message: `NicknameConflict: Device nickname "${nickname}" is already in use.`,
+        },
+        { status: 409 }
+      );
+    }
+
     const token = `axd_${randomHex(24)}`;
     const tokenHash = await sha256Hex(token);
     const now = new Date().toISOString();
-    const name = (body.name || id).trim();
+    const name = (body.name && body.name.trim()) || nickname;
 
     this.ctx.storage.sql.exec(
-      `INSERT INTO devices (id, user_id, name, token_hash, status, paused, created_at)
-       VALUES (?, ?, ?, ?, 'offline', 0, ?)`,
+      `INSERT INTO devices (id, user_id, name, nickname, token_hash, status, paused, created_at)
+       VALUES (?, ?, ?, ?, ?, 'offline', 0, ?)`,
       id,
       userId,
       name,
+      nickname,
       tokenHash,
       now
     );
@@ -1562,12 +1905,106 @@ export class AxonHubDO {
     return Response.json(
       {
         ok: true,
-        message: `Device '${id}' registered.`,
+        message: `Device '${nickname}' registered.`,
         device: toPublicDevice(created, false),
         token,
+        device_token: token,
       },
       { status: 201 }
     );
+  }
+
+  private updateDeviceNickname({
+    userId,
+    deviceId,
+    nickname,
+  }: {
+    userId: string;
+    deviceId: string;
+    nickname: unknown;
+  }): { ok: true; device: PublicDevice; message: string } | { ok: false; status: number; message: string } {
+    const row = this.findDevice(deviceId);
+    if (!row || row.user_id !== userId) {
+      return { ok: false, status: 404, message: `Device '${deviceId}' not found.` };
+    }
+
+    const check = validateDeviceNickname(nickname);
+    if (!check.ok) {
+      return { ok: false, status: 400, message: check.message };
+    }
+
+    if (this.findDuplicateNickname(userId, check.value, deviceId)) {
+      return {
+        ok: false,
+        status: 409,
+        message: `NicknameConflict: Device nickname "${check.value}" is already in use.`,
+      };
+    }
+
+    this.ctx.storage.sql.exec(
+      `UPDATE devices SET nickname = ?, name = ? WHERE id = ? AND user_id = ?`,
+      check.value,
+      check.value,
+      deviceId,
+      userId
+    );
+
+    const updated = this.findDevice(deviceId)!;
+    return {
+      ok: true,
+      message: `Nickname saved: "${check.value}"`,
+      device: toPublicDevice(updated, this.isDeviceLiveOnline(updated)),
+    };
+  }
+
+  private handleUserUpdateDevice(
+    userId: string,
+    deviceId: string,
+    body: { nickname?: string; paused?: boolean }
+  ): Response {
+    const row = this.findDevice(deviceId);
+    if (!row || row.user_id !== userId) {
+      return Response.json(
+        { ok: false, message: `Device '${deviceId}' not found.` },
+        { status: 404 }
+      );
+    }
+
+    if (body.nickname === undefined && typeof body.paused !== "boolean") {
+      return Response.json(
+        { ok: false, message: "Provide 'nickname' or 'paused' to update the device." },
+        { status: 400 }
+      );
+    }
+
+    let message = `Device '${deviceId}' updated.`;
+
+    if (body.nickname !== undefined) {
+      const nickRes = this.updateDeviceNickname({
+        userId,
+        deviceId,
+        nickname: body.nickname,
+      });
+      if (!nickRes.ok) {
+        return Response.json({ ok: false, message: nickRes.message }, { status: nickRes.status });
+      }
+      message = nickRes.message;
+    }
+
+    if (typeof body.paused === "boolean") {
+      const pauseRes = this.handleUserTogglePause(userId, deviceId, body.paused);
+      if (!pauseRes.ok) return pauseRes;
+      if (body.nickname === undefined) {
+        return pauseRes;
+      }
+    }
+
+    const updated = this.findDevice(deviceId)!;
+    return Response.json({
+      ok: true,
+      message,
+      device: toPublicDevice(updated, this.isDeviceLiveOnline(updated)),
+    });
   }
 
   private handleUserGetDevice(userId: string, deviceId: string): Response {
@@ -1687,16 +2124,24 @@ export class AxonHubDO {
   private handleUserListLogs(userId: string, deviceId: string, limit: number): Response {
     const rows = deviceId
       ? this.ctx.storage.sql
-          .exec<CommandLogRow>(
-            `SELECT * FROM command_logs WHERE user_id = ? AND device_id = ? ORDER BY id DESC LIMIT ?`,
+          .exec<CommandLogRow & { current_nickname?: string | null }>(
+            `SELECT l.*, d.nickname AS current_nickname
+             FROM command_logs l
+             LEFT JOIN devices d ON d.id = l.device_id
+             WHERE l.user_id = ? AND l.device_id = ?
+             ORDER BY l.id DESC LIMIT ?`,
             userId,
             deviceId,
             limit
           )
           .toArray()
       : this.ctx.storage.sql
-          .exec<CommandLogRow>(
-            `SELECT * FROM command_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?`,
+          .exec<CommandLogRow & { current_nickname?: string | null }>(
+            `SELECT l.*, d.nickname AS current_nickname
+             FROM command_logs l
+             LEFT JOIN devices d ON d.id = l.device_id
+             WHERE l.user_id = ?
+             ORDER BY l.id DESC LIMIT ?`,
             userId,
             limit
           )
@@ -1705,23 +2150,59 @@ export class AxonHubDO {
     return Response.json({
       ok: true,
       message: `${rows.length} log entry(ies) loaded.`,
-      logs: rows.map((r) => ({
-        id: r.id,
-        time: r.created_at,
-        created_at: r.created_at,
-        deviceId: r.device_id,
-        device_id: r.device_id,
-        tool: r.tool_name,
-        tool_name: r.tool_name,
-        command: r.summary || r.tool_name,
-        summary: r.summary,
-        status: r.status,
-        ok: r.status === "ok",
-        duration_ms: r.duration_ms,
-        message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
-        output: r.output || r.error_message || "",
-      })),
+      logs: rows.map((r) => {
+        const nickname = r.current_nickname || r.device_nickname || r.device_id;
+        return {
+          id: r.id,
+          time: r.created_at,
+          created_at: r.created_at,
+          deviceId: r.device_id,
+          device_id: r.device_id,
+          deviceNickname: nickname,
+          device_nickname: nickname,
+          tool: r.tool_name,
+          tool_name: r.tool_name,
+          command: r.summary || r.tool_name,
+          summary: r.summary,
+          status: r.status,
+          ok: r.status === "ok",
+          duration_ms: r.duration_ms,
+          message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
+          output: r.output || r.error_message || "",
+        };
+      }),
     });
+  }
+
+  private async handleHubToolCall(body: {
+    userId?: string;
+    device?: string;
+    tool?: string;
+    args?: Record<string, unknown>;
+  }): Promise<Response> {
+    const userId = String(body.userId || "").trim();
+    const tool = String(body.tool || "").trim();
+    if (!userId || !tool) {
+      return Response.json(
+        { ok: false, message: "userId and tool are required." },
+        { status: 400 }
+      );
+    }
+
+    let resolved: PublicDevice;
+    try {
+      resolved = this.resolveUserDevice(userId, body.device);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.startsWith("DeviceNotFound:")
+        ? 404
+        : message.startsWith("DeviceUnavailable:")
+          ? 503
+          : 400;
+      return Response.json({ ok: false, message }, { status });
+    }
+
+    return await this.handleToolCall(userId, resolved.id, tool, body.args || {}, false);
   }
 
   private async handleToolCall(
@@ -1748,15 +2229,29 @@ export class AxonHubDO {
     }
 
     const logUserId = row.user_id;
+    const deviceNickname = (row.nickname || row.name || row.id).trim();
     const summary =
       tool === "execute_command"
         ? String(args.command || "")
         : `${tool} ${JSON.stringify(args)}`.slice(0, 180);
 
     if (row.paused === 1) {
-      const msg = `Device '${deviceId}' is paused.`;
-      this.writeLog(logUserId, deviceId, tool, summary, "rejected", Date.now() - started, msg, msg);
-      return Response.json({ ok: false, message: msg }, { status: 423 });
+      const msg = `Device '${deviceNickname}' is paused.`;
+      this.writeLog(
+        logUserId,
+        deviceId,
+        tool,
+        summary,
+        "rejected",
+        Date.now() - started,
+        msg,
+        msg,
+        deviceNickname
+      );
+      return Response.json(
+        { ok: false, message: msg, device_id: deviceId, device_nickname: deviceNickname },
+        { status: 423 }
+      );
     }
 
     if (tool === "get_system_info" && this.getAuthenticatedDeviceSockets(deviceId).length === 0) {
@@ -1819,7 +2314,8 @@ export class AxonHubDO {
       logStatus,
       Date.now() - started,
       res.ok ? null : res.message,
-      outputText
+      outputText,
+      deviceNickname
     );
 
     const status = res.ok ? 200 : res.timedOut ? 504 : 502;
@@ -1827,6 +2323,8 @@ export class AxonHubDO {
       {
         ok: res.ok,
         message: res.message,
+        device_id: deviceId,
+        device_nickname: deviceNickname,
         data:
           res.result ??
           (res.output !== undefined
@@ -2352,10 +2850,11 @@ export class AxonHubDO {
 
   private handleAdminListLogs(limit: number): Response {
     const rows = this.ctx.storage.sql
-      .exec<CommandLogRow & { owner_email?: string }>(
-        `SELECT l.*, u.email AS owner_email
+      .exec<CommandLogRow & { owner_email?: string; current_nickname?: string | null }>(
+        `SELECT l.*, u.email AS owner_email, d.nickname AS current_nickname
          FROM command_logs l
          LEFT JOIN users u ON u.id = l.user_id
+         LEFT JOIN devices d ON d.id = l.device_id
          ORDER BY l.id DESC LIMIT ?`,
         limit
       )
@@ -2364,24 +2863,29 @@ export class AxonHubDO {
     return Response.json({
       ok: true,
       message: `${rows.length} audit log(s) loaded.`,
-      logs: rows.map((r) => ({
-        id: r.id,
-        time: r.created_at,
-        created_at: r.created_at,
-        user_id: r.user_id,
-        owner_email: r.owner_email || r.user_id,
-        deviceId: r.device_id,
-        device_id: r.device_id,
-        tool: r.tool_name,
-        tool_name: r.tool_name,
-        command: r.summary || r.tool_name,
-        summary: r.summary,
-        status: r.status,
-        ok: r.status === "ok",
-        duration_ms: r.duration_ms,
-        message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
-        output: r.output || r.error_message || "",
-      })),
+      logs: rows.map((r) => {
+        const nickname = r.current_nickname || r.device_nickname || r.device_id;
+        return {
+          id: r.id,
+          time: r.created_at,
+          created_at: r.created_at,
+          user_id: r.user_id,
+          owner_email: r.owner_email || r.user_id,
+          deviceId: r.device_id,
+          device_id: r.device_id,
+          deviceNickname: nickname,
+          device_nickname: nickname,
+          tool: r.tool_name,
+          tool_name: r.tool_name,
+          command: r.summary || r.tool_name,
+          summary: r.summary,
+          status: r.status,
+          ok: r.status === "ok",
+          duration_ms: r.duration_ms,
+          message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
+          output: r.output || r.error_message || "",
+        };
+      }),
     });
   }
 

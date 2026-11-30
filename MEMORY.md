@@ -25,7 +25,8 @@ Persistent context for all agents working on this repo. Read `AGENTS.md`, `proje
 | Baseline Freeze | Forensic audit complete; verified architecture, test status, and known gaps frozen in `project/BASELINE.md` | ✅ Complete |
 | Initial Setup Gate | Atomic `/setup` first-time admin flow (`setup-status`, `/setup`, `SetupGuard`, `AdminSetupPage.jsx`) locking `/` until first admin is created | ✅ Complete |
 | Public Product Landing | Desktop Commander-style landing page at `/` (Navbar jump links, 2-col Hero + live AI-to-PC terminal showcase, Supported MCP Clients, 3x2 Capabilities, 3-step Quickstart, Guardrails, clean Footer; zero `Demo` badge or `/admin/*` links on `/`) | ✅ Complete |
-| Desktop Agent (`agent/`) | Modular hardware-guarded Python WSS agent (`agent.py`, `guardrails.py`, `tools.py`, `tray.py`), 100% `AxonHubDO` protocol aligned, Nuitka `build.bat` (`AxonDesk.exe`), and `test_agent.py` (10/10 tests passing) | ✅ Complete |
+| Desktop Agent (`agent/`) | Modular hardware-guarded Python WSS agent (`agent.py`, `guardrails.py`, `tools.py`, `tray.py`), 100% `AxonHubDO` protocol aligned, Nuitka `build.bat` (`AxonDesk.exe`), and `test_agent.py` (13/13 tests passing) | ✅ Complete |
+| Multi-Device Nicknames & Unified MCP Hub | Per-user unique device nicknames (Add/Inline Edit/Save via `PATCH /api/users/devices/:id`), personal Unified Multi-Device MCP endpoint (`/mcp/hub` + `GET/POST /api/users/mcp-hub[/rotate]`), `list_devices` tool + nickname-routed tool calls across DO, Pages Functions, Node server, and compact UI | ✅ Complete |
 
 ## Locked UI rules (summary — full contract in `project/UI_DESIGN_SYSTEM.md`)
 

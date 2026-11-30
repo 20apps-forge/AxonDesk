@@ -37,6 +37,7 @@ app.get("/devices", async (c) => {
 const registerSchema = z.object({
   id: z.string().trim().min(2).max(64).optional(),
   name: z.string().trim().min(1).max(128).optional(),
+  nickname: z.string().trim().min(1).max(64).optional(),
 });
 
 app.post("/devices", async (c) => {
@@ -65,6 +66,31 @@ app.get("/devices/:id", async (c) => {
     await getStub(c.env).fetch(
       `https://do/internal/users/devices/${id}?userId=${encodeURIComponent(userId)}`
     )
+  );
+});
+
+const updateDeviceSchema = z.object({
+  nickname: z.string().optional(),
+  paused: z.boolean().optional(),
+});
+
+app.patch("/devices/:id", async (c) => {
+  const userId = getUserId(c.env);
+  const id = encodeURIComponent(c.req.param("id"));
+  const raw = await c.req.json().catch(() => null);
+  const parsed = updateDeviceSchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json(
+      { ok: false, message: parsed.error.issues[0]?.message || "Invalid device update payload." },
+      400
+    );
+  }
+  return forwardJson(
+    await getStub(c.env).fetch(`https://do/internal/users/devices/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId, ...parsed.data }),
+    })
   );
 });
 
@@ -102,6 +128,54 @@ app.delete("/devices/:id", async (c) => {
       { method: "DELETE" }
     )
   );
+});
+
+app.get("/mcp-hub", async (c) => {
+  const userId = getUserId(c.env);
+  const res = await getStub(c.env).fetch(
+    `https://do/internal/users/mcp-hub?userId=${encodeURIComponent(userId)}`
+  );
+  const body = (await res.json().catch(() => ({
+    ok: false,
+    message: `HUB_DO returned HTTP ${res.status}`,
+  }))) as { ok?: boolean; token?: string; path?: string; message?: string };
+  if (!res.ok || !body.ok || !body.token) {
+    return c.json(body, res.status as 200);
+  }
+  const origin = new URL(c.req.url).origin;
+  const mcpUrl = `${origin}/mcp/hub?token=${encodeURIComponent(body.token)}`;
+  return c.json({
+    ok: true,
+    message: body.message || "Unified MCP hub endpoint loaded.",
+    token: body.token,
+    mcp_url: mcpUrl,
+    url: mcpUrl,
+  });
+});
+
+app.post("/mcp-hub/rotate", async (c) => {
+  const userId = getUserId(c.env);
+  const res = await getStub(c.env).fetch("https://do/internal/users/mcp-hub/rotate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ userId }),
+  });
+  const body = (await res.json().catch(() => ({
+    ok: false,
+    message: `HUB_DO returned HTTP ${res.status}`,
+  }))) as { ok?: boolean; token?: string; path?: string; message?: string };
+  if (!res.ok || !body.ok || !body.token) {
+    return c.json(body, res.status as 200);
+  }
+  const origin = new URL(c.req.url).origin;
+  const mcpUrl = `${origin}/mcp/hub?token=${encodeURIComponent(body.token)}`;
+  return c.json({
+    ok: true,
+    message: body.message || "Unified MCP hub token rotated.",
+    token: body.token,
+    mcp_url: mcpUrl,
+    url: mcpUrl,
+  });
 });
 
 app.get("/logs", async (c) => {

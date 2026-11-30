@@ -17,6 +17,7 @@ export function AdminFleetTable({ devices = [], loading = false, onKillSwitch })
     (d) =>
       !query ||
       (d.id || "").toLowerCase().includes(query.toLowerCase()) ||
+      (d.nickname || "").toLowerCase().includes(query.toLowerCase()) ||
       (d.name || "").toLowerCase().includes(query.toLowerCase()) ||
       (d.owner_email || "").toLowerCase().includes(query.toLowerCase())
   );
@@ -52,7 +53,8 @@ export function AdminFleetTable({ devices = [], loading = false, onKillSwitch })
     >
       <Table
         columns={[
-          { key: "id", label: "Device ID", render: (d) => <Text as="span" variant="mono">{d.id}</Text> },
+          { key: "nickname", label: "Nickname", render: (d) => <Text as="span" variant="body">{d.nickname || d.name || d.id}</Text> },
+          { key: "id", label: "Device ID", render: (d) => <Text as="span" variant="mono" color="secondary">{d.id}</Text> },
           { key: "owner", label: "Owner", render: (d) => <Text as="span" variant="caption">{d.owner_email || d.user_id}</Text> },
           {
             key: "status",

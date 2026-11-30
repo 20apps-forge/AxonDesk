@@ -76,15 +76,36 @@ export const api = {
     return requestJson("/api/users/devices", { method: "GET" });
   },
 
-  async registerUserDevice({ id, name }) {
-    if (import.meta.env.DEV) return (await loadDemo()).userRegisterDevice({ id, name });
+  async registerUserDevice({ id, name, nickname }) {
+    const cleanNickname = (nickname ?? name ?? "").trim();
+    if (import.meta.env.DEV) {
+      return (await loadDemo()).userRegisterDevice({ id, name: cleanNickname, nickname: cleanNickname });
+    }
     return requestJson("/api/users/devices", {
       method: "POST",
       body: JSON.stringify({
         ...(id?.trim() ? { id: id.trim() } : {}),
-        ...(name?.trim() ? { name: name.trim() } : {}),
+        ...(cleanNickname ? { nickname: cleanNickname, name: cleanNickname } : {}),
       }),
     });
+  },
+
+  async updateUserDevice(deviceId, patch) {
+    if (import.meta.env.DEV) return (await loadDemo()).userUpdateDevice(deviceId, patch);
+    return requestJson(`/api/users/devices/${encodeURIComponent(deviceId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async getUserMcpHub() {
+    if (import.meta.env.DEV) return (await loadDemo()).userGetMcpHub();
+    return requestJson("/api/users/mcp-hub", { method: "GET" });
+  },
+
+  async rotateUserMcpHub() {
+    if (import.meta.env.DEV) return (await loadDemo()).userRotateMcpHub();
+    return requestJson("/api/users/mcp-hub/rotate", { method: "POST" });
   },
 
   async rotateDeviceToken(deviceId) {

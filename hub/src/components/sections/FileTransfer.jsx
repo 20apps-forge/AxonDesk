@@ -81,7 +81,7 @@ export function FileTransfer({ devices = [], loading = false, onSend, sending = 
               onChange={(e) => setDeviceId(e.target.value)}
               options={devices.map((d) => ({
                 value: d.id,
-                label: `${d.name || d.id} (${d.status})`,
+                label: `${d.nickname || d.name || d.id} (${d.status})`,
               }))}
             />
           ) : loading ? (

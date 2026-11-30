@@ -190,36 +190,66 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
       }
     }
 
-    // Protect /mcp/:deviceId routes via device token
+    // Protect /mcp/hub (user unified MCP token) and /mcp/:deviceId (per-device token)
     if (url.pathname.startsWith("/mcp/")) {
       const parts = url.pathname.split("/").filter(Boolean);
-      const deviceId = parts[1] ? decodeURIComponent(parts[1]) : "";
+      const target = parts[1] ? decodeURIComponent(parts[1]) : "";
       const token = (url.searchParams.get("token") || extractBearer(request)).trim();
-
-      if (!deviceId || !token) {
-        const res = Response.json(
-          { ok: false, message: "Device ID and device token (?token= or Bearer) are required." },
-          { status: 401 }
-        );
-        applyCorsHeaders(res.headers, request, env);
-        return res;
-      }
-
       const stub = env.HUB_DO.get(env.HUB_DO.idFromName("default"));
-      const verifyRes = await stub.fetch("https://do/internal/verify-mcp", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ deviceId, token }),
-      });
 
-      if (!verifyRes.ok) {
-        const errBody = await verifyRes.json().catch(() => ({
+      if (target === "hub") {
+        if (!token) {
+          const res = Response.json(
+            { ok: false, message: "Unified MCP hub token (?token= or Bearer) is required." },
+            { status: 401 }
+          );
+          applyCorsHeaders(res.headers, request, env);
+          return res;
+        }
+        const verifyRes = await stub.fetch("https://do/internal/verify-mcp-hub", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        const verifyBody = (await verifyRes.json().catch(() => ({
           ok: false,
-          message: "Invalid device token.",
-        }));
-        const res = Response.json(errBody, { status: verifyRes.status });
-        applyCorsHeaders(res.headers, request, env);
-        return res;
+          message: "Invalid unified MCP hub token.",
+        }))) as { ok?: boolean; userId?: string; message?: string };
+
+        if (!verifyRes.ok || !verifyBody.ok || !verifyBody.userId) {
+          const res = Response.json(
+            { ok: false, message: verifyBody.message || "Invalid unified MCP hub token." },
+            { status: verifyRes.status || 401 }
+          );
+          applyCorsHeaders(res.headers, request, env);
+          return res;
+        }
+        context.data.mcpHubUserId = verifyBody.userId;
+      } else {
+        if (!target || !token) {
+          const res = Response.json(
+            { ok: false, message: "Device ID and device token (?token= or Bearer) are required." },
+            { status: 401 }
+          );
+          applyCorsHeaders(res.headers, request, env);
+          return res;
+        }
+
+        const verifyRes = await stub.fetch("https://do/internal/verify-mcp", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ deviceId: target, token }),
+        });
+
+        if (!verifyRes.ok) {
+          const errBody = await verifyRes.json().catch(() => ({
+            ok: false,
+            message: "Invalid device token.",
+          }));
+          const res = Response.json(errBody, { status: verifyRes.status });
+          applyCorsHeaders(res.headers, request, env);
+          return res;
+        }
       }
     }
 

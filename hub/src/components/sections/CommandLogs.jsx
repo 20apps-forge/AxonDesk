@@ -38,6 +38,9 @@ export function CommandLogs({
   const [lastResult, setLastResult] = useState(null);
 
   const selectedDeviceId = deviceId || devices[0]?.id || "";
+  const nicknameById = new Map(
+    devices.map((d) => [d.id, d.nickname || d.name || d.id])
+  );
 
   const run = async () => {
     if (!selectedDeviceId.trim() || !command.trim()) {
@@ -45,6 +48,7 @@ export function CommandLogs({
       return;
     }
     const targetDevice = selectedDeviceId.trim();
+    const targetNickname = nicknameById.get(targetDevice) || targetDevice;
     const targetCommand = command.trim();
     try {
       const result = await onCommand?.({
@@ -55,6 +59,7 @@ export function CommandLogs({
       const ok = !result || result.ok !== false;
       setLastResult({
         deviceId: targetDevice,
+        deviceNickname: targetNickname,
         command: targetCommand,
         ok,
         message,
@@ -92,7 +97,7 @@ export function CommandLogs({
                 onChange={(e) => setDeviceId(e.target.value)}
                 options={devices.map((d) => ({
                   value: d.id,
-                  label: `${d.name || d.id} (${d.status})`,
+                  label: `${d.nickname || d.name || d.id} (${d.status})`,
                 }))}
               />
             ) : loading ? (
@@ -147,7 +152,7 @@ export function CommandLogs({
         >
           <div className="stack-sm">
             <Text as="div" variant="mono" color="secondary">
-              {lastResult.deviceId} · {lastResult.command} · {lastResult.message}
+              {lastResult.deviceNickname || lastResult.deviceId} · {lastResult.command} · {lastResult.message}
             </Text>
             <pre className="mono-pre">{lastResult.output || "—"}</pre>
           </div>
@@ -165,7 +170,11 @@ export function CommandLogs({
             {
               key: "deviceId",
               label: "Device",
-              render: (l) => <Text as="span" variant="mono">{l.deviceId || l.device_id}</Text>,
+              render: (l) => {
+                const devId = l.deviceId || l.device_id;
+                const nick = l.device_nickname || l.deviceNickname || nicknameById.get(devId) || devId;
+                return <Text as="span" variant="body">{nick}</Text>;
+              },
             },
             {
               key: "command",

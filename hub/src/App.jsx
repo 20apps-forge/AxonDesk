@@ -34,8 +34,11 @@ function RedirectTo({ to }) {
 function UserWorkspace() {
   const [devices, setDevices] = useState([]);
   const [logs, setLogs] = useState([]);
+  const [mcpHubUrl, setMcpHubUrl] = useState("");
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [loadingMcpHub, setLoadingMcpHub] = useState(false);
+  const [rotatingMcpHub, setRotatingMcpHub] = useState(false);
   const [runningCommand, setRunningCommand] = useState(false);
   const [sendingFiles, setSendingFiles] = useState(false);
   const [hubOnline, setHubOnline] = useState(true);
@@ -69,12 +72,29 @@ function UserWorkspace() {
     }
   }, []);
 
+  const refreshMcpHub = useCallback(async () => {
+    setLoadingMcpHub(true);
+    try {
+      const res = await api.getUserMcpHub();
+      if (res.ok && res.mcp_url) {
+        setMcpHubUrl(res.mcp_url);
+      }
+      return res;
+    } finally {
+      setLoadingMcpHub(false);
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
-    const [devRes, logRes] = await Promise.all([refreshDevices(), refreshLogs()]);
+    const [devRes, logRes] = await Promise.all([
+      refreshDevices(),
+      refreshLogs(),
+      refreshMcpHub(),
+    ]);
     if (devRes?.ok) return devRes;
     if (logRes?.ok) return logRes;
     return devRes;
-  }, [refreshDevices, refreshLogs]);
+  }, [refreshDevices, refreshLogs, refreshMcpHub]);
 
   useEffect(() => {
     refreshAll();
@@ -84,6 +104,30 @@ function UserWorkspace() {
     const res = await api.registerUserDevice(payload);
     if (res.ok) await refreshDevices();
     return res;
+  };
+
+  const handleRenameDevice = async (deviceId, nickname) => {
+    const res = await api.updateUserDevice(deviceId, { nickname });
+    if (res.ok && res.device) {
+      setDevices((prev) =>
+        prev.map((d) => (d.id === deviceId ? { ...d, ...res.device } : d))
+      );
+      await refreshLogs();
+    }
+    return res;
+  };
+
+  const handleRotateMcpHub = async () => {
+    setRotatingMcpHub(true);
+    try {
+      const res = await api.rotateUserMcpHub();
+      if (res.ok && res.mcp_url) {
+        setMcpHubUrl(res.mcp_url);
+      }
+      return res;
+    } finally {
+      setRotatingMcpHub(false);
+    }
   };
 
   const handleRotateToken = async (deviceId) => {
@@ -142,6 +186,11 @@ function UserWorkspace() {
               <UserDashboardPage
                 devices={devices}
                 loading={loadingDevices}
+                mcpHubUrl={mcpHubUrl}
+                loadingMcpHub={loadingMcpHub}
+                rotatingMcpHub={rotatingMcpHub}
+                onRotateMcpHub={handleRotateMcpHub}
+                onRenameDevice={handleRenameDevice}
                 onTogglePause={handleTogglePause}
                 onDelete={handleDeleteDevice}
               />
@@ -153,6 +202,11 @@ function UserWorkspace() {
               <UserDashboardPage
                 devices={devices}
                 loading={loadingDevices}
+                mcpHubUrl={mcpHubUrl}
+                loadingMcpHub={loadingMcpHub}
+                rotatingMcpHub={rotatingMcpHub}
+                onRotateMcpHub={handleRotateMcpHub}
+                onRenameDevice={handleRenameDevice}
                 onTogglePause={handleTogglePause}
                 onDelete={handleDeleteDevice}
               />
@@ -164,8 +218,13 @@ function UserWorkspace() {
               <UserDevicesPage
                 devices={devices}
                 loading={loadingDevices}
+                mcpHubUrl={mcpHubUrl}
+                loadingMcpHub={loadingMcpHub}
+                rotatingMcpHub={rotatingMcpHub}
+                onRotateMcpHub={handleRotateMcpHub}
                 onRefresh={refreshDevices}
                 onRegister={handleRegisterDevice}
+                onRenameDevice={handleRenameDevice}
                 onRotateToken={handleRotateToken}
                 onTogglePause={handleTogglePause}
                 onDelete={handleDeleteDevice}
@@ -179,8 +238,13 @@ function UserWorkspace() {
               <UserDevicesPage
                 devices={devices}
                 loading={loadingDevices}
+                mcpHubUrl={mcpHubUrl}
+                loadingMcpHub={loadingMcpHub}
+                rotatingMcpHub={rotatingMcpHub}
+                onRotateMcpHub={handleRotateMcpHub}
                 onRefresh={refreshDevices}
                 onRegister={handleRegisterDevice}
+                onRenameDevice={handleRenameDevice}
                 onRotateToken={handleRotateToken}
                 onTogglePause={handleTogglePause}
                 onDelete={handleDeleteDevice}

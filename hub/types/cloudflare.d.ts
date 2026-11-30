@@ -32,6 +32,7 @@ declare global {
     sessionToken?: string;
     sessionUser?: SessionUserData | null;
     adminKeyValid?: boolean;
+    mcpHubUserId?: string;
   }
 
   interface PagesEventContext<

@@ -2,6 +2,10 @@ import { DatabaseSync } from "node:sqlite";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  resolveUserDevice as resolveDeviceFromList,
+  validateDeviceNickname,
+} from "../hub/src/lib/deviceNickname.js";
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HEARTBEAT_STALE_MS = 30_000;
@@ -41,6 +45,34 @@ function safeEqualText(a, b) {
   const digestA = crypto.createHash("sha256").update(String(a)).digest();
   const digestB = crypto.createHash("sha256").update(String(b)).digest();
   return crypto.timingSafeEqual(digestA, digestB);
+}
+
+function encryptMcpTokenNode(plainToken, secret) {
+  const key = crypto.createHash("sha256").update(String(secret)).digest();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const enc = Buffer.concat([cipher.update(String(plainToken), "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1:${iv.toString("hex")}:${Buffer.concat([enc, tag]).toString("hex")}`;
+}
+
+function decryptMcpTokenNode(encoded, secret) {
+  if (typeof encoded !== "string" || !encoded.startsWith("v1:")) return null;
+  const parts = encoded.split(":");
+  if (parts.length !== 3) return null;
+  try {
+    const key = crypto.createHash("sha256").update(String(secret)).digest();
+    const iv = Buffer.from(parts[1], "hex");
+    const combined = Buffer.from(parts[2], "hex");
+    if (combined.length <= 16) return null;
+    const data = combined.subarray(0, combined.length - 16);
+    const tag = combined.subarray(combined.length - 16);
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
 }
 
 export function hashPassword(password) {
@@ -140,12 +172,15 @@ function toPublicDevice(row, hasLiveSocket, ownerEmail) {
     }
   }
 
+  const nickname = String(row.nickname || row.name || row.id).trim();
+
   return {
     id: row.id,
     user_id: row.user_id,
     ...(ownerEmail ? { owner_email: ownerEmail } : {}),
-    name: row.name || row.id,
-    hostname: row.name || row.id,
+    nickname,
+    name: nickname,
+    hostname: row.name || nickname,
     status: effectiveStatus,
     os: row.os_info ?? null,
     os_info: row.os_info ?? null,
@@ -182,6 +217,8 @@ export function createAuthDb({
       status TEXT NOT NULL DEFAULT 'active',
       max_devices INTEGER NOT NULL DEFAULT 5,
       password_hash TEXT NOT NULL,
+      mcp_token_hash TEXT,
+      mcp_token_enc TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       last_login_at TEXT
@@ -202,6 +239,7 @@ export function createAuthDb({
       id           TEXT PRIMARY KEY,
       user_id      TEXT NOT NULL DEFAULT 'system',
       name         TEXT,
+      nickname     TEXT NOT NULL DEFAULT '',
       token_hash   TEXT NOT NULL,
       status       TEXT NOT NULL DEFAULT 'offline',
       os_info      TEXT,
@@ -217,22 +255,28 @@ export function createAuthDb({
     CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id);
 
     CREATE TABLE IF NOT EXISTS command_logs (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id       TEXT NOT NULL DEFAULT 'system',
-      device_id     TEXT NOT NULL,
-      tool_name     TEXT NOT NULL,
-      summary       TEXT,
-      status        TEXT NOT NULL,
-      duration_ms   INTEGER,
-      error_message TEXT,
-      output        TEXT,
-      created_at    TEXT NOT NULL
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id         TEXT NOT NULL DEFAULT 'system',
+      device_id       TEXT NOT NULL,
+      device_nickname TEXT,
+      tool_name       TEXT NOT NULL,
+      summary         TEXT,
+      status          TEXT NOT NULL,
+      duration_ms     INTEGER,
+      error_message   TEXT,
+      output          TEXT,
+      created_at      TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_command_logs_user_id ON command_logs(user_id);
     CREATE INDEX IF NOT EXISTS idx_command_logs_device_id ON command_logs(device_id);
 
     CREATE TABLE IF NOT EXISTS system_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS internal_secrets (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
@@ -248,8 +292,12 @@ export function createAuthDb({
   for (const alter of [
     `ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
     `ALTER TABLE users ADD COLUMN max_devices INTEGER NOT NULL DEFAULT 5`,
+    `ALTER TABLE users ADD COLUMN mcp_token_hash TEXT`,
+    `ALTER TABLE users ADD COLUMN mcp_token_enc TEXT`,
     `ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
+    `ALTER TABLE devices ADD COLUMN nickname TEXT NOT NULL DEFAULT ''`,
     `ALTER TABLE command_logs ADD COLUMN output TEXT`,
+    `ALTER TABLE command_logs ADD COLUMN device_nickname TEXT`,
   ]) {
     try {
       db.exec(alter);
@@ -257,6 +305,13 @@ export function createAuthDb({
       /* column already exists */
     }
   }
+
+  db.exec(`
+    UPDATE devices
+    SET nickname = COALESCE(NULLIF(TRIM(name), ''), id)
+    WHERE TRIM(COALESCE(nickname, '')) = '';
+    CREATE INDEX IF NOT EXISTS idx_users_mcp_token_hash ON users(mcp_token_hash);
+  `);
 
   // If an older DB created sessions with REFERENCES users(id), migrate sessions table cleanly
   // so virtual break-glass 'admin-key' sessions work without creating fake rows in users.
@@ -888,6 +943,117 @@ export function createAuthDb({
     return check;
   }
 
+  function getMcpEncryptionSecret() {
+    const envSecret = String(process.env.MCP_TOKEN_SECRET || "").trim();
+    if (envSecret) return envSecret;
+    const existing = db
+      .prepare("SELECT value FROM internal_secrets WHERE key = 'mcp_token_enc_secret' LIMIT 1")
+      .get();
+    if (existing?.value) return String(existing.value);
+    const generated = crypto.randomBytes(32).toString("hex");
+    db.prepare(
+      "INSERT OR IGNORE INTO internal_secrets (key, value) VALUES ('mcp_token_enc_secret', ?)"
+    ).run(generated);
+    const row = db
+      .prepare("SELECT value FROM internal_secrets WHERE key = 'mcp_token_enc_secret' LIMIT 1")
+      .get();
+    return String(row?.value || generated);
+  }
+
+  function ensureUserMcpHubToken(userId, forceRotate = false) {
+    if (!userId || userId === "admin-key") {
+      return {
+        ok: false,
+        status: 400,
+        message: "Unified MCP hub token requires a registered user account.",
+      };
+    }
+    const userRow = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(userId);
+    if (!userRow) {
+      return { ok: false, status: 404, message: "User account not found." };
+    }
+    if (!userRow.active || userRow.status === "suspended") {
+      return { ok: false, status: 403, message: "User account is suspended." };
+    }
+
+    const secret = getMcpEncryptionSecret();
+    if (!forceRotate && userRow.mcp_token_hash && userRow.mcp_token_enc) {
+      const decrypted = decryptMcpTokenNode(userRow.mcp_token_enc, secret);
+      if (decrypted && safeEqualText(sha256Hex(decrypted), userRow.mcp_token_hash)) {
+        return { ok: true, status: 200, token: decrypted };
+      }
+    }
+
+    const token = `axm_${crypto.randomBytes(24).toString("hex")}`;
+    const tokenHash = sha256Hex(token);
+    const tokenEnc = encryptMcpTokenNode(token, secret);
+    db.prepare("UPDATE users SET mcp_token_hash = ?, mcp_token_enc = ? WHERE id = ?").run(
+      tokenHash,
+      tokenEnc,
+      userId
+    );
+    return { ok: true, status: 200, token };
+  }
+
+  function getUserMcpHubToken(userId) {
+    return ensureUserMcpHubToken(userId, false);
+  }
+
+  function rotateUserMcpHubToken(userId) {
+    return ensureUserMcpHubToken(userId, true);
+  }
+
+  function verifyMcpHubToken(token) {
+    const clean = String(token || "").trim();
+    if (!clean) {
+      return {
+        ok: false,
+        status: 401,
+        message: "Unified MCP hub token (?token= or Bearer) is required.",
+      };
+    }
+    const hash = sha256Hex(clean);
+    const userRow = db
+      .prepare("SELECT * FROM users WHERE mcp_token_hash = ? LIMIT 1")
+      .get(hash);
+    if (!userRow || !userRow.mcp_token_hash || !safeEqualText(hash, userRow.mcp_token_hash)) {
+      return { ok: false, status: 401, message: "Invalid unified MCP hub token." };
+    }
+    if (!userRow.active || userRow.status === "suspended") {
+      return { ok: false, status: 403, message: "Account is suspended." };
+    }
+    return {
+      ok: true,
+      status: 200,
+      userId: userRow.id,
+      userEmail: userRow.email,
+      message: "Unified MCP token valid.",
+    };
+  }
+
+  function findDuplicateNickname(userId, nickname, excludeDeviceId = "") {
+    if (excludeDeviceId) {
+      return (
+        db
+          .prepare(
+            `SELECT id FROM devices
+             WHERE user_id = ? AND LOWER(TRIM(nickname)) = LOWER(TRIM(?)) AND id != ?
+             LIMIT 1`
+          )
+          .get(userId, nickname, excludeDeviceId) || null
+      );
+    }
+    return (
+      db
+        .prepare(
+          `SELECT id FROM devices
+           WHERE user_id = ? AND LOWER(TRIM(nickname)) = LOWER(TRIM(?))
+           LIMIT 1`
+        )
+        .get(userId, nickname) || null
+    );
+  }
+
   function markDeviceAuthenticated(deviceId, { name = null, osInfo = null } = {}) {
     const now = new Date().toISOString();
     const row = findDevice(deviceId);
@@ -897,10 +1063,11 @@ export function createAuthDb({
       `UPDATE devices
        SET status = ?,
            name = COALESCE(?, name),
+           nickname = CASE WHEN TRIM(COALESCE(nickname, '')) = '' THEN COALESCE(?, name, id) ELSE nickname END,
            os_info = COALESCE(?, os_info),
            last_seen = ?
        WHERE id = ?`
-    ).run(nextStatus, name, osInfo, now, deviceId);
+    ).run(nextStatus, name, name, osInfo, now, deviceId);
   }
 
   function markDeviceDisconnected(deviceId) {
@@ -947,7 +1114,12 @@ export function createAuthDb({
     return rows.map((row) => toPublicDevice(row, hasLiveSocketFn(row.id)));
   }
 
-  function registerUserDevice({ userId, id, name }) {
+  function resolveUserDevice(userId, target, hasLiveSocketFn = () => false) {
+    const devices = listUserDevices(userId, hasLiveSocketFn);
+    return resolveDeviceFromList(devices, target);
+  }
+
+  function registerUserDevice({ userId, id, name, nickname }) {
     const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(userId);
     const maxDevices = owner ? Number(owner.max_devices ?? 5) : 100;
 
@@ -983,15 +1155,42 @@ export function createAuthDb({
       };
     }
 
+    const rawNickname =
+      typeof nickname === "string" && nickname.trim()
+        ? nickname
+        : typeof name === "string" && name.trim()
+          ? name
+          : devId;
+    const nickCheck = validateDeviceNickname(rawNickname);
+    if (!nickCheck.ok) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, message: nickCheck.message },
+      };
+    }
+    const cleanNickname = nickCheck.value;
+
+    if (findDuplicateNickname(userId, cleanNickname)) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          message: `NicknameConflict: Device nickname "${cleanNickname}" is already in use.`,
+        },
+      };
+    }
+
     const token = `axd_${crypto.randomBytes(24).toString("hex")}`;
     const tokenHash = sha256Hex(token);
     const now = new Date().toISOString();
-    const devName = (name || devId).trim();
+    const devName = (typeof name === "string" && name.trim()) || cleanNickname;
 
     db.prepare(
-      `INSERT INTO devices (id, user_id, name, token_hash, status, paused, created_at)
-       VALUES (?, ?, ?, ?, 'offline', 0, ?)`
-    ).run(devId, userId, devName, tokenHash, now);
+      `INSERT INTO devices (id, user_id, name, nickname, token_hash, status, paused, created_at)
+       VALUES (?, ?, ?, ?, ?, 'offline', 0, ?)`
+    ).run(devId, userId, devName, cleanNickname, tokenHash, now);
 
     const created = findDevice(devId);
     return {
@@ -999,9 +1198,105 @@ export function createAuthDb({
       status: 201,
       body: {
         ok: true,
-        message: `Device '${devId}' registered.`,
+        message: `Device '${cleanNickname}' registered.`,
         device: toPublicDevice(created, false),
         token,
+        device_token: token,
+      },
+    };
+  }
+
+  function updateDeviceNickname({ userId, deviceId, nickname }, hasLiveSocket = false) {
+    const row = findDevice(deviceId);
+    if (!row || row.user_id !== userId) {
+      return {
+        ok: false,
+        status: 404,
+        body: { ok: false, message: `Device '${deviceId}' not found.` },
+      };
+    }
+    const check = validateDeviceNickname(nickname);
+    if (!check.ok) {
+      return { ok: false, status: 400, body: { ok: false, message: check.message } };
+    }
+    if (findDuplicateNickname(userId, check.value, deviceId)) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          message: `NicknameConflict: Device nickname "${check.value}" is already in use.`,
+        },
+      };
+    }
+    db.prepare("UPDATE devices SET nickname = ?, name = ? WHERE id = ? AND user_id = ?").run(
+      check.value,
+      check.value,
+      deviceId,
+      userId
+    );
+    const updated = findDevice(deviceId);
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message: `Nickname saved: "${check.value}"`,
+        device: toPublicDevice(updated, hasLiveSocket),
+      },
+    };
+  }
+
+  function updateUserDevice(userId, deviceId, patch = {}, hasLiveSocket = false) {
+    const row = findDevice(deviceId);
+    if (!row || row.user_id !== userId) {
+      return {
+        ok: false,
+        status: 404,
+        body: { ok: false, message: `Device '${deviceId}' not found.` },
+      };
+    }
+    if (patch.nickname === undefined && typeof patch.paused !== "boolean") {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, message: "Provide 'nickname' or 'paused' to update the device." },
+      };
+    }
+
+    let message = `Device '${deviceId}' updated.`;
+    let pausedChanged = false;
+    let nextPausedVal = row.paused === 1;
+
+    if (patch.nickname !== undefined) {
+      const nickRes = updateDeviceNickname(
+        { userId, deviceId, nickname: patch.nickname },
+        hasLiveSocket
+      );
+      if (!nickRes.ok) return nickRes;
+      message = nickRes.body.message;
+    }
+
+    if (typeof patch.paused === "boolean") {
+      const pauseRes = toggleUserDevicePause(userId, deviceId, patch.paused, hasLiveSocket);
+      if (!pauseRes.ok) return pauseRes;
+      pausedChanged = true;
+      nextPausedVal = pauseRes.body.device.paused;
+      if (patch.nickname === undefined) {
+        return { ...pauseRes, pausedChanged, paused: nextPausedVal };
+      }
+    }
+
+    const updated = findDevice(deviceId);
+    return {
+      ok: true,
+      status: 200,
+      pausedChanged,
+      paused: nextPausedVal,
+      body: {
+        ok: true,
+        message,
+        device: toPublicDevice(updated, hasLiveSocket),
       },
     };
   }
@@ -1091,15 +1386,20 @@ export function createAuthDb({
     status,
     durationMs,
     errorMessage = null,
-    output = null
+    output = null,
+    deviceNickname = null
   ) {
     const safeOutput = typeof output === "string" ? output.slice(0, 32768) : null;
+    const existingDev = deviceNickname ? null : findDevice(deviceId);
+    const resolvedNickname =
+      deviceNickname || existingDev?.nickname || existingDev?.name || deviceId;
     db.prepare(
-      `INSERT INTO command_logs (user_id, device_id, tool_name, summary, status, duration_ms, error_message, output, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO command_logs (user_id, device_id, device_nickname, tool_name, summary, status, duration_ms, error_message, output, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       userId,
       deviceId,
+      resolvedNickname,
       toolName,
       summary,
       status,
@@ -1119,31 +1419,48 @@ export function createAuthDb({
     const limit = parseLimit(limitRaw, 100);
     const rows = deviceId
       ? db
-          .prepare("SELECT * FROM command_logs WHERE user_id = ? AND device_id = ? ORDER BY id DESC LIMIT ?")
+          .prepare(
+            `SELECT l.*, d.nickname AS current_nickname
+             FROM command_logs l
+             LEFT JOIN devices d ON d.id = l.device_id
+             WHERE l.user_id = ? AND l.device_id = ?
+             ORDER BY l.id DESC LIMIT ?`
+          )
           .all(userId, deviceId, limit)
       : db
-          .prepare("SELECT * FROM command_logs WHERE user_id = ? ORDER BY id DESC LIMIT ?")
+          .prepare(
+            `SELECT l.*, d.nickname AS current_nickname
+             FROM command_logs l
+             LEFT JOIN devices d ON d.id = l.device_id
+             WHERE l.user_id = ?
+             ORDER BY l.id DESC LIMIT ?`
+          )
           .all(userId, limit);
 
     return {
       ok: true,
       message: `${rows.length} log entry(ies) loaded.`,
-      logs: rows.map((r) => ({
-        id: r.id,
-        time: r.created_at,
-        created_at: r.created_at,
-        deviceId: r.device_id,
-        device_id: r.device_id,
-        tool: r.tool_name,
-        tool_name: r.tool_name,
-        command: r.summary || r.tool_name,
-        summary: r.summary,
-        status: r.status,
-        ok: r.status === "ok",
-        duration_ms: r.duration_ms,
-        message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
-        output: r.output || r.error_message || "",
-      })),
+      logs: rows.map((r) => {
+        const nickname = r.current_nickname || r.device_nickname || r.device_id;
+        return {
+          id: r.id,
+          time: r.created_at,
+          created_at: r.created_at,
+          deviceId: r.device_id,
+          device_id: r.device_id,
+          deviceNickname: nickname,
+          device_nickname: nickname,
+          tool: r.tool_name,
+          tool_name: r.tool_name,
+          command: r.summary || r.tool_name,
+          summary: r.summary,
+          status: r.status,
+          ok: r.status === "ok",
+          duration_ms: r.duration_ms,
+          message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
+          output: r.output || r.error_message || "",
+        };
+      }),
     };
   }
 
@@ -1228,33 +1545,39 @@ export function createAuthDb({
     const limit = parseLimit(limitRaw, 150);
     const rows = db
       .prepare(
-        `SELECT l.*, u.email AS owner_email
+        `SELECT l.*, u.email AS owner_email, d.nickname AS current_nickname
          FROM command_logs l
          LEFT JOIN users u ON u.id = l.user_id
+         LEFT JOIN devices d ON d.id = l.device_id
          ORDER BY l.id DESC LIMIT ?`
       )
       .all(limit);
     return {
       ok: true,
       message: `${rows.length} audit log(s) loaded.`,
-      logs: rows.map((r) => ({
-        id: r.id,
-        time: r.created_at,
-        created_at: r.created_at,
-        user_id: r.user_id,
-        owner_email: r.owner_email || r.user_id,
-        deviceId: r.device_id,
-        device_id: r.device_id,
-        tool: r.tool_name,
-        tool_name: r.tool_name,
-        command: r.summary || r.tool_name,
-        summary: r.summary,
-        status: r.status,
-        ok: r.status === "ok",
-        duration_ms: r.duration_ms,
-        message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
-        output: r.output || r.error_message || "",
-      })),
+      logs: rows.map((r) => {
+        const nickname = r.current_nickname || r.device_nickname || r.device_id;
+        return {
+          id: r.id,
+          time: r.created_at,
+          created_at: r.created_at,
+          user_id: r.user_id,
+          owner_email: r.owner_email || r.user_id,
+          deviceId: r.device_id,
+          device_id: r.device_id,
+          deviceNickname: nickname,
+          device_nickname: nickname,
+          tool: r.tool_name,
+          tool_name: r.tool_name,
+          command: r.summary || r.tool_name,
+          summary: r.summary,
+          status: r.status,
+          ok: r.status === "ok",
+          duration_ms: r.duration_ms,
+          message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
+          output: r.output || r.error_message || "",
+        };
+      }),
     };
   }
 
@@ -1310,11 +1633,17 @@ export function createAuthDb({
     findDevice,
     verifyDeviceCredentials,
     verifyMcpAccess,
+    getUserMcpHubToken,
+    rotateUserMcpHubToken,
+    verifyMcpHubToken,
+    resolveUserDevice,
     markDeviceAuthenticated,
     markDeviceDisconnected,
     recordDeviceHeartbeat,
     listUserDevices,
     registerUserDevice,
+    updateDeviceNickname,
+    updateUserDevice,
     getUserDevice,
     rotateDeviceToken,
     toggleUserDevicePause,

@@ -358,3 +358,285 @@ test("BUG-01 + BUG-02 + ERR-02 + CSRF: unified production app mounts workspace, 
 
   authDb.close();
 });
+
+test("Multi-device nickname CRUD, 409 conflict, and Unified /mcp/hub routing", async () => {
+  const authDb = createAuthDb({ dbPath: ":memory:", getAdminKey: () => "prod-admin-key" });
+  const broker = createAgentBroker(authDb);
+  const app = createProductionApp({
+    authDb,
+    broker,
+    getAdminKey: () => "prod-admin-key",
+    getAllowedOrigins: () => "",
+  });
+
+  // Setup admin and register a standard user
+  await app.request("http://localhost/api/auth/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+    body: JSON.stringify({ email: "admin@hub.local", password: "RootPass#2026" }),
+  });
+  const regRes = await app.request("http://localhost/api/auth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+    body: JSON.stringify({ name: "Multi User", email: "multi@hub.local", password: "UserPass#2026" }),
+  });
+  assert.equal(regRes.status, 201);
+  const { token: userToken } = await regRes.json();
+
+  // 1. Register first device with nickname
+  const dev1Res = await app.request("http://localhost/api/users/devices", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+    body: JSON.stringify({ id: "dev-home-01", nickname: "Home-PC" }),
+  });
+  assert.equal(dev1Res.status, 201);
+  const dev1Json = await dev1Res.json();
+  assert.equal(dev1Json.device.nickname, "Home-PC");
+  assert.ok(dev1Json.device_token.startsWith("axd_"));
+  assert.equal(dev1Json.device_token, dev1Json.token);
+
+  // 2. Duplicate nickname (case-insensitive) -> 409 NicknameConflict
+  const dupRes = await app.request("http://localhost/api/users/devices", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+    body: JSON.stringify({ id: "dev-dup-01", nickname: "  home-pc  " }),
+  });
+  assert.equal(dupRes.status, 409);
+  const dupJson = await dupRes.json();
+  assert.equal(dupJson.message, 'NicknameConflict: Device nickname "home-pc" is already in use.');
+
+  // 3. Register second device with unique nickname
+  const dev2Res = await app.request("http://localhost/api/users/devices", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+    body: JSON.stringify({ id: "dev-office-02", nickname: "Office-Laptop" }),
+  });
+  assert.equal(dev2Res.status, 201);
+
+  // 4. PATCH /api/users/devices/:id rejects case-insensitive conflict with another device
+  const patchConflict = await app.request("http://localhost/api/users/devices/dev-office-02", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+    body: JSON.stringify({ nickname: "HOME-PC" }),
+  });
+  assert.equal(patchConflict.status, 409);
+  const patchConflictJson = await patchConflict.json();
+  assert.equal(
+    patchConflictJson.message,
+    'NicknameConflict: Device nickname "HOME-PC" is already in use.'
+  );
+
+  // 5. PATCH /api/users/devices/:id renames device cleanly
+  const patchOk = await app.request("http://localhost/api/users/devices/dev-home-01", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+    body: JSON.stringify({ nickname: "Studio-PC" }),
+  });
+  assert.equal(patchOk.status, 200);
+  const patchOkJson = await patchOk.json();
+  assert.equal(patchOkJson.device.nickname, "Studio-PC");
+  assert.equal(patchOkJson.message, 'Nickname saved: "Studio-PC"');
+
+  // 6. GET /api/users/mcp-hub returns personal Unified MCP URL
+  const hubRes = await app.request("http://localhost/api/users/mcp-hub", {
+    headers: { Authorization: `Bearer ${userToken}` },
+  });
+  assert.equal(hubRes.status, 200);
+  const hubJson = await hubRes.json();
+  assert.ok(hubJson.mcp_token.startsWith("axm_"));
+  assert.ok(hubJson.mcp_url.includes(`/mcp/hub?token=${hubJson.mcp_token}`));
+
+  // 7. POST /mcp/hub without token -> 401
+  const unauthHub = await app.request("http://localhost/mcp/hub", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+  });
+  assert.equal(unauthHub.status, 401);
+
+  // 8. POST /mcp/hub?token=... initialize injects live nicknames in instructions
+  const hubInit = await app.request(
+    `http://localhost/mcp/hub?token=${encodeURIComponent(hubJson.mcp_token)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    }
+  ).then((r) => r.json());
+  assert.ok(hubInit.result.instructions.includes("Studio-PC"));
+  assert.ok(hubInit.result.instructions.includes("Office-Laptop"));
+
+  // 9. tools/list returns list_devices + 6 tools with optional `device` argument
+  const hubTools = await app.request("http://localhost/mcp/hub", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${hubJson.mcp_token}`,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  }).then((r) => r.json());
+  assert.equal(hubTools.result.tools.length, 7);
+  assert.equal(hubTools.result.tools[0].name, "list_devices");
+  for (const t of hubTools.result.tools.slice(1)) {
+    assert.ok(t.inputSchema.properties.device);
+  }
+
+  // 10. tools/call list_devices returns live devices with nicknames
+  const listCall = await app.request("http://localhost/mcp/hub", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${hubJson.mcp_token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "list_devices", arguments: {} },
+    }),
+  }).then((r) => r.json());
+  assert.equal(listCall.result.isError, false);
+  const parsedList = JSON.parse(listCall.result.content[0].text);
+  assert.equal(parsedList.devices.length, 2);
+  assert.ok(parsedList.devices.some((d) => d.nickname === "Studio-PC"));
+
+  // 11. Simulate Studio-PC online in broker and call get_system_info by space/hyphen normalized nickname ("studio pc")
+  authDb.markDeviceAuthenticated("dev-home-01", { osInfo: "Windows 11 Pro" });
+  const origHasLive = broker.hasLiveSocket;
+  const origDispatch = broker.dispatchToAgent;
+  broker.hasLiveSocket = (devId) => devId === "dev-home-01";
+  broker.dispatchToAgent = async (devId, _reqId, payload) => ({
+    ok: true,
+    result: {
+      device_id: devId,
+      tool: payload.tool,
+      os_info: "Windows 11 Pro",
+      cpu_percent: 12.5,
+      ram_percent: 38.0,
+    },
+    message: "ok",
+  });
+
+  const infoCall = await app.request("http://localhost/mcp/hub", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${hubJson.mcp_token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "get_system_info", arguments: { device: "studio pc" } },
+    }),
+  }).then((r) => r.json());
+  assert.equal(infoCall.result.isError, false);
+  const parsedInfo = JSON.parse(infoCall.result.content[0].text);
+  assert.equal(parsedInfo.device, "Studio-PC");
+  assert.equal(parsedInfo.device_id, "dev-home-01");
+
+  // 11b. Omitting `device` auto-selects Studio-PC when it is the single online device
+  const autoCall = await app.request("http://localhost/mcp/hub", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${hubJson.mcp_token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 40,
+      method: "tools/call",
+      params: { name: "get_system_info", arguments: {} },
+    }),
+  }).then((r) => r.json());
+  assert.equal(autoCall.result.isError, false);
+  const parsedAuto = JSON.parse(autoCall.result.content[0].text);
+  assert.equal(parsedAuto.device, "Studio-PC");
+
+  broker.hasLiveSocket = origHasLive;
+  broker.dispatchToAgent = origDispatch;
+
+  // 12. Unknown nickname returns exact DeviceNotFound error
+  const missingCall = await app.request("http://localhost/mcp/hub", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${hubJson.mcp_token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "execute_command", arguments: { device: "Ghost-PC", command: "whoami" } },
+    }),
+  }).then((r) => r.json());
+  assert.equal(missingCall.result.isError, true);
+  assert.ok(missingCall.result.content[0].text.includes('DeviceNotFound: No device matched \\"Ghost-PC\\"') || missingCall.result.content[0].text.includes('DeviceNotFound: No device matched "Ghost-PC"'));
+
+  // 13. Offline device returns DeviceUnavailable error on execute_command
+  const offlineCall = await app.request("http://localhost/mcp/hub", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${hubJson.mcp_token}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: { name: "execute_command", arguments: { device: "Office-Laptop", command: "whoami" } },
+    }),
+  }).then((r) => r.json());
+  assert.equal(offlineCall.result.isError, true);
+  const offlineParsed = JSON.parse(offlineCall.result.content[0].text);
+  assert.equal(offlineParsed.message, 'DeviceUnavailable: "Office-Laptop" is currently offline.');
+
+  // 14. Rotating hub token immediately invalidates the old token
+  const rotRes = await app.request("http://localhost/api/users/mcp-hub/rotate", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${userToken}` },
+  });
+  assert.equal(rotRes.status, 200);
+  const rotJson = await rotRes.json();
+  assert.notEqual(rotJson.mcp_token, hubJson.mcp_token);
+
+  const staleAttempt = await app.request(
+    `http://localhost/mcp/hub?token=${encodeURIComponent(hubJson.mcp_token)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "initialize" }),
+    }
+  );
+  assert.equal(staleAttempt.status, 401);
+
+  const freshAttempt = await app.request(
+    `http://localhost/mcp/hub?token=${encodeURIComponent(rotJson.mcp_token)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "initialize" }),
+    }
+  );
+  assert.equal(freshAttempt.status, 200);
+
+  // 15. Per-device /mcp/:deviceId still works intact
+  const perDeviceMcp = await app.request("http://localhost/mcp/dev-home-01", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${dev1Json.device_token}`,
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+  });
+  assert.equal(perDeviceMcp.status, 200);
+
+  // 16. User logs include device_nickname
+  const logsRes = await app.request("http://localhost/api/users/logs", {
+    headers: { Authorization: `Bearer ${userToken}` },
+  }).then((r) => r.json());
+  assert.ok(logsRes.logs.some((l) => l.device_nickname === "Studio-PC"));
+
+  authDb.close();
+});
+

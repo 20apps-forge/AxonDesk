@@ -44,15 +44,34 @@ export async function invokeDeviceTool(authDb, broker, { userId, deviceId, tool,
   }
 
   const logUserId = row.user_id;
+  const deviceNickname = String(row.nickname || row.name || row.id).trim();
   const summary =
     cleanTool === "execute_command"
       ? String(args.command || "")
       : `${cleanTool} ${JSON.stringify(args)}`.slice(0, 180);
 
   if (row.paused === 1) {
-    const msg = `Device '${cleanDeviceId}' is paused.`;
-    authDb.writeLog(logUserId, cleanDeviceId, cleanTool, summary, "rejected", Date.now() - started, msg, msg);
-    return { status: 423, body: { ok: false, message: msg } };
+    const msg = `Device '${deviceNickname}' is paused.`;
+    authDb.writeLog(
+      logUserId,
+      cleanDeviceId,
+      cleanTool,
+      summary,
+      "rejected",
+      Date.now() - started,
+      msg,
+      msg,
+      deviceNickname
+    );
+    return {
+      status: 423,
+      body: {
+        ok: false,
+        message: msg,
+        device_id: cleanDeviceId,
+        device_nickname: deviceNickname,
+      },
+    };
   }
 
   if (cleanTool === "get_system_info" && !broker.hasLiveSocket(cleanDeviceId)) {
@@ -113,7 +132,8 @@ export async function invokeDeviceTool(authDb, broker, { userId, deviceId, tool,
     logStatus,
     Date.now() - started,
     res.ok ? null : res.message,
-    outputText
+    outputText,
+    deviceNickname
   );
 
   const httpStatus = res.ok ? 200 : res.timedOut ? 504 : 502;
@@ -122,6 +142,8 @@ export async function invokeDeviceTool(authDb, broker, { userId, deviceId, tool,
     body: {
       ok: res.ok,
       message: res.message,
+      device_id: cleanDeviceId,
+      device_nickname: deviceNickname,
       data:
         res.result ??
         (res.output !== undefined
@@ -152,6 +174,7 @@ export function createUserWorkspaceRoutes(authDb, broker) {
       userId: user.id,
       id: typeof body.id === "string" ? body.id.trim() : undefined,
       name: typeof body.name === "string" ? body.name.trim() : undefined,
+      nickname: typeof body.nickname === "string" ? body.nickname.trim() : undefined,
     });
     return c.json(result.body, result.status);
   });
@@ -160,6 +183,32 @@ export function createUserWorkspaceRoutes(authDb, broker) {
     const user = c.get("sessionUser");
     const id = decodeURIComponent(c.req.param("id"));
     const result = authDb.getUserDevice(user.id, id, (devId) => broker.hasLiveSocket(devId));
+    return c.json(result.body, result.status);
+  });
+
+  router.patch("/devices/:id", async (c) => {
+    const user = c.get("sessionUser");
+    const id = decodeURIComponent(c.req.param("id"));
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid device update payload." }, 400);
+    }
+    const hasSocket = broker.hasLiveSocket(id);
+    const result = authDb.updateUserDevice(
+      user.id,
+      id,
+      {
+        ...(body.nickname !== undefined ? { nickname: body.nickname } : {}),
+        ...(typeof body.paused === "boolean" ? { paused: body.paused } : {}),
+      },
+      hasSocket
+    );
+    if (result.ok && result.pausedChanged) {
+      broker.sendControlToDevice(id, {
+        type: "control",
+        action: result.paused ? "pause" : "resume",
+      });
+    }
     return c.json(result.body, result.status);
   });
 
@@ -196,6 +245,42 @@ export function createUserWorkspaceRoutes(authDb, broker) {
       broker.closeDeviceSockets(id, 4001, "Device removed by owner");
     }
     return c.json(result.body, result.status);
+  });
+
+  router.get("/mcp-hub", (c) => {
+    const user = c.get("sessionUser");
+    const res = authDb.getUserMcpHubToken(user.id);
+    if (!res.ok) {
+      return c.json({ ok: false, message: res.message }, res.status || 400);
+    }
+    const origin = new URL(c.req.url).origin;
+    const mcpUrl = `${origin}/mcp/hub?token=${encodeURIComponent(res.token)}`;
+    return c.json({
+      ok: true,
+      message: "Unified MCP hub endpoint loaded.",
+      token: res.token,
+      mcp_token: res.token,
+      mcp_url: mcpUrl,
+      url: mcpUrl,
+    });
+  });
+
+  router.post("/mcp-hub/rotate", (c) => {
+    const user = c.get("sessionUser");
+    const res = authDb.rotateUserMcpHubToken(user.id);
+    if (!res.ok) {
+      return c.json({ ok: false, message: res.message }, res.status || 400);
+    }
+    const origin = new URL(c.req.url).origin;
+    const mcpUrl = `${origin}/mcp/hub?token=${encodeURIComponent(res.token)}`;
+    return c.json({
+      ok: true,
+      message: "Unified MCP hub token rotated.",
+      token: res.token,
+      mcp_token: res.token,
+      mcp_url: mcpUrl,
+      url: mcpUrl,
+    });
   });
 
   router.get("/logs", (c) => {

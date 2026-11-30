@@ -118,17 +118,31 @@ export function createProductionApp({
 
     if (p.startsWith("/mcp/")) {
       const parts = p.split("/").filter(Boolean);
-      const deviceId = parts[1] ? decodeURIComponent(parts[1]) : "";
+      const target = parts[1] ? decodeURIComponent(parts[1]) : "";
       const devToken = (c.req.query("token") || extractBearer(c)).trim();
-      if (!deviceId || !devToken) {
-        return c.json(
-          { ok: false, message: "Device ID and device token (?token= or Bearer) are required." },
-          401
-        );
-      }
-      const check = authDb.verifyMcpAccess(deviceId, devToken);
-      if (!check.ok) {
-        return c.json({ ok: false, message: check.message }, check.status || 401);
+      if (target === "hub") {
+        if (!devToken) {
+          return c.json(
+            { ok: false, message: "Unified MCP hub token (?token= or Bearer) is required." },
+            401
+          );
+        }
+        const check = authDb.verifyMcpHubToken(devToken);
+        if (!check.ok) {
+          return c.json({ ok: false, message: check.message }, check.status || 401);
+        }
+        c.set("mcpHubUserId", check.userId);
+      } else {
+        if (!target || !devToken) {
+          return c.json(
+            { ok: false, message: "Device ID and device token (?token= or Bearer) are required." },
+            401
+          );
+        }
+        const check = authDb.verifyMcpAccess(target, devToken);
+        if (!check.ok) {
+          return c.json({ ok: false, message: check.message }, check.status || 401);
+        }
       }
     }
 

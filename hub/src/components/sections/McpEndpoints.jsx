@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button, Card, Form, Input, Select, Text } from "../ui";
+import { Button, Card, Form, Icon, Input, Select, Text } from "../ui";
 import { toast } from "../../lib/toast";
 
 const TOOLS = [
@@ -10,6 +10,67 @@ const TOOLS = [
   { value: "write_file", label: "write_file" },
   { value: "delete_path", label: "delete_path" },
 ];
+
+export function UnifiedMcpCard({
+  mcpUrl = "",
+  loading = false,
+  rotating = false,
+  onRotate,
+}) {
+  const copyUrl = async () => {
+    if (!mcpUrl) return;
+    try {
+      await navigator.clipboard.writeText(mcpUrl);
+      toast.success("Unified MCP URL copied.");
+    } catch {
+      toast.info(mcpUrl);
+    }
+  };
+
+  const handleRotate = async () => {
+    if (!onRotate || rotating) return;
+    const res = await onRotate();
+    toast.report({
+      action: "mcp.hub.rotate",
+      status: res?.ok === false ? "error" : "ok",
+      message: res?.message ?? (res?.ok === false ? "Failed to rotate token." : "Unified MCP hub token rotated."),
+    });
+  };
+
+  return (
+    <Card
+      title="Unified Multi-Device MCP URL"
+      padding="sm"
+      actions={
+        <div className="table-actions">
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={!mcpUrl || loading}
+            onClick={copyUrl}
+          >
+            <Icon name="copy" size={12} /> Copy URL
+          </Button>
+          {onRotate && (
+            <Button
+              size="sm"
+              variant="secondary"
+              loading={rotating}
+              disabled={loading || rotating}
+              onClick={handleRotate}
+            >
+              <Icon name="refresh" size={12} /> Rotate Token
+            </Button>
+          )}
+        </div>
+      }
+    >
+      <pre className="mono-pre">
+        {loading ? "Loading MCP hub URL..." : mcpUrl || "Unavailable"}
+      </pre>
+    </Card>
+  );
+}
 
 export function McpEndpoints({ onInvoke }) {
   const [tool, setTool] = useState(TOOLS[0].value);

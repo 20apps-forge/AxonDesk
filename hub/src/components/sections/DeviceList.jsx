@@ -23,19 +23,68 @@ export function DeviceList({
   basePath = "/users/devices",
   onTogglePause,
   onRotateToken,
+  onRename,
   onDelete,
 }) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(null);
   const [busyId, setBusyId] = useState("");
+  const [editingId, setEditingId] = useState("");
+  const [draftNickname, setDraftNickname] = useState("");
+  const [savingId, setSavingId] = useState("");
 
   const filtered = devices.filter(
     (d) =>
       !query ||
+      (d.nickname || "").toLowerCase().includes(query.toLowerCase()) ||
       (d.name || "").toLowerCase().includes(query.toLowerCase()) ||
       (d.id || "").toLowerCase().includes(query.toLowerCase()) ||
       (d.hostname || "").toLowerCase().includes(query.toLowerCase())
   );
+
+  const startEdit = (e, device) => {
+    e?.stopPropagation();
+    setEditingId(device.id);
+    setDraftNickname(device.nickname || device.name || device.id || "");
+  };
+
+  const cancelEdit = (e) => {
+    e?.stopPropagation();
+    setEditingId("");
+    setDraftNickname("");
+  };
+
+  const saveEdit = async (e, device) => {
+    e?.stopPropagation();
+    if (!onRename || savingId) return;
+    setSavingId(device.id);
+    try {
+      const res = await onRename(device.id, draftNickname);
+      const savedNickname = res?.device?.nickname || draftNickname.trim();
+      const message =
+        res?.message ||
+        (res?.ok === false
+          ? "Failed to update nickname."
+          : `Nickname saved: "${savedNickname}"`);
+      toast.report({
+        action: "device.nickname",
+        deviceId: device.id,
+        status: res?.ok === false ? "error" : "ok",
+        message,
+      });
+      if (res?.ok !== false) {
+        setEditingId("");
+        setDraftNickname("");
+        if (selected?.id === device.id && res?.device) {
+          setSelected(res.device);
+        }
+      }
+    } catch (err) {
+      toast.error(err?.message ?? String(err));
+    } finally {
+      setSavingId("");
+    }
+  };
 
   const handlePauseToggle = async (device) => {
     if (!onTogglePause) return;
@@ -104,9 +153,69 @@ export function DeviceList({
         <Table
           columns={[
             {
-              key: "name",
-              label: "Name",
-              render: (d) => <Text as="span" variant="body">{d.name || d.id}</Text>,
+              key: "nickname",
+              label: "Nickname",
+              render: (d) => {
+                const displayNick = d.nickname || d.name || d.id;
+                if (editingId === d.id) {
+                  return (
+                    <div
+                      className="inline-edit"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Input
+                        size="sm"
+                        className="inline-edit__input"
+                        value={draftNickname}
+                        aria-label="Edit device nickname"
+                        onChange={(e) => setDraftNickname(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            saveEdit(e, d);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            cancelEdit(e);
+                          }
+                        }}
+                        autoFocus
+                      />
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        loading={savingId === d.id}
+                        disabled={savingId === d.id}
+                        onClick={(e) => saveEdit(e, d)}
+                      >
+                        Save
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={savingId === d.id}
+                        onClick={cancelEdit}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="inline-edit">
+                    <Text as="span" variant="body">{displayNick}</Text>
+                    {onRename && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label={`Edit nickname for ${displayNick}`}
+                        onClick={(e) => startEdit(e, d)}
+                      >
+                        <Icon name="edit" size={12} /> Edit
+                      </Button>
+                    )}
+                  </div>
+                );
+              },
             },
             {
               key: "id",
@@ -135,14 +244,17 @@ export function DeviceList({
           ]}
           rows={filtered}
           emptyMessage={loading ? "Loading devices" : "No devices connected"}
-          onRowClick={setSelected}
+          onRowClick={(d) => {
+            if (editingId === d.id) return;
+            setSelected(d);
+          }}
         />
       </Card>
 
       <Modal
         open={!!selected}
         onClose={() => setSelected(null)}
-        title={selected?.name || selected?.id || "Device"}
+        title={selected?.nickname || selected?.name || selected?.id || "Device"}
         footer={
           selected && (
             <>
@@ -192,6 +304,8 @@ export function DeviceList({
       >
         {selected && (
           <div className="grid grid--2">
+            <Text as="span" variant="label">Nickname</Text>
+            <Text as="span" variant="body">{selected.nickname || selected.name || selected.id}</Text>
             <Text as="span" variant="label">Device ID</Text>
             <Text as="span" variant="mono">{selected.id}</Text>
             <Text as="span" variant="label">Status</Text>

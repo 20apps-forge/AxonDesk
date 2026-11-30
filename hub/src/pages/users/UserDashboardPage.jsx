@@ -1,30 +1,21 @@
 import { DeviceList } from "../../components/sections/DeviceList";
-import { Button, Card, Icon, Text } from "../../components/ui";
+import { UnifiedMcpCard } from "../../components/sections/McpEndpoints";
+import { Icon, Text } from "../../components/ui";
 import { Link } from "../../router/AppRouter";
-import { toast } from "../../lib/toast";
 
 export function UserDashboardPage({
   devices = [],
   loading = false,
+  mcpHubUrl = "",
+  loadingMcpHub = false,
+  rotatingMcpHub = false,
+  onRotateMcpHub,
+  onRenameDevice,
   onTogglePause,
   onDelete,
 }) {
   const onlineCount = devices.filter((d) => d.status === "online").length;
   const pausedCount = devices.filter((d) => d.paused).length;
-  const primaryDevice = devices[0];
-  const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const quickMcpUrl = primaryDevice
-    ? `${origin}/mcp/${encodeURIComponent(primaryDevice.id)}`
-    : `${origin}/mcp/<deviceId>`;
-
-  const copyMcp = async () => {
-    try {
-      await navigator.clipboard.writeText(quickMcpUrl);
-      toast.success("MCP URL copied.");
-    } catch {
-      toast.info(quickMcpUrl);
-    }
-  };
 
   return (
     <div className="page">
@@ -55,22 +46,18 @@ export function UserDashboardPage({
         </div>
       </div>
 
-      <Card
-        title="Quick MCP endpoint"
-        padding="sm"
-        actions={
-          <Button size="sm" variant="secondary" onClick={copyMcp}>
-            <Icon name="copy" size={12} /> Copy URL
-          </Button>
-        }
-      >
-        <Text as="span" variant="mono" color="secondary">{quickMcpUrl}</Text>
-      </Card>
+      <UnifiedMcpCard
+        mcpUrl={mcpHubUrl}
+        loading={loadingMcpHub}
+        rotating={rotatingMcpHub}
+        onRotate={onRotateMcpHub}
+      />
 
       <DeviceList
         devices={devices}
         loading={loading}
         basePath="/users/devices"
+        onRename={onRenameDevice}
         onTogglePause={onTogglePause}
         onDelete={onDelete}
       />

@@ -22,3 +22,4 @@ Index of all development-time notes. Update whenever a note is added/removed.
 | `2026-11-30-003-phase-progress-log.md` | 2026-11-30 | `003` — Phase completion tracker, scope lock check & next-phase ledger (`0 / 5` completed) |
 | `2026-11-30-004-error-handling-matrix.md` | 2026-11-30 | `004` — Existing error handling inventory & missing error handling plan (`ERR-01`..`ERR-12`) |
 | `2026-11-30-005-actual-feature-status.md` | 2026-11-30 | `005` — Ground-truth matrix of Actually Working vs Partial/Broken vs Pending features per phase |
+| `2026-11-30-006-multi-device-nickname-and-mcp-hub.md` | 2026-11-30 | Multi-Device Nickname Management & Unified Nickname-Routed `/mcp/hub` implementation plan and verification log |

@@ -36,7 +36,11 @@ export function AdminLogsPage({ logs = [], loading = false, onRefresh }) {
             {
               key: "device",
               label: "Device",
-              render: (l) => <Text as="span" variant="mono">{l.deviceId || l.device_id}</Text>,
+              render: (l) => (
+                <Text as="span" variant="body">
+                  {l.device_nickname || l.deviceId || l.device_id}
+                </Text>
+              ),
             },
             {
               key: "command",

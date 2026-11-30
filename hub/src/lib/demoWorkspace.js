@@ -3,8 +3,19 @@
  * Tree-shaken completely out of production `hub/dist/` bundles.
  */
 
+import { validateDeviceNickname } from "./deviceNickname.js";
+
 const STORE_KEY = "axondesk.dev.workspace.v1";
 const SESSION_KEY = "axondesk.dev.session.v1";
+
+function createDemoMcpToken() {
+  return `axm_demo_${Math.random().toString(16).slice(2, 14)}${Math.random().toString(16).slice(2, 10)}`;
+}
+
+function buildDemoMcpUrl(token) {
+  const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+  return `${origin}/mcp/hub?token=${encodeURIComponent(token)}`;
+}
 
 function createSeedState() {
   const now = new Date().toISOString();
@@ -19,6 +30,7 @@ function createSeedState() {
         status: "active",
         active: true,
         max_devices: 5,
+        mcp_token: createDemoMcpToken(),
         created_at: "2026-11-30T00:00:00.000Z",
       },
     ],
@@ -26,6 +38,7 @@ function createSeedState() {
       {
         id: "pc-office-01",
         user_id: "demo-user-1",
+        nickname: "Office-Workstation",
         name: "Office-Workstation",
         hostname: "Office-Workstation",
         status: "online",
@@ -44,6 +57,7 @@ function createSeedState() {
       {
         id: "pc-build-02",
         user_id: "demo-admin-1",
+        nickname: "Build-Runner",
         name: "Build-Runner",
         hostname: "Build-Runner",
         status: "offline",
@@ -68,6 +82,7 @@ function createSeedState() {
         user_id: "demo-user-1",
         deviceId: "pc-office-01",
         device_id: "pc-office-01",
+        device_nickname: "Office-Workstation",
         tool: "get_system_info",
         tool_name: "get_system_info",
         command: "get_system_info",
@@ -122,7 +137,7 @@ function writeSessionId(id) {
 
 function sanitizeUser(u, state) {
   if (!u) return null;
-  const { password: _pw, ...rest } = u;
+  const { password: _pw, mcp_token: _tok, ...rest } = u;
   const deviceCount = state.devices.filter((d) => d.user_id === u.id).length;
   return { ...rest, active: u.status === "active", device_count: deviceCount };
 }
@@ -323,15 +338,49 @@ export const demoWorkspace = {
   },
 
   // --- User Workspace ---
+  async userGetMcpHub() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, message: "User authentication required." };
+    if (!user.mcp_token) {
+      user.mcp_token = createDemoMcpToken();
+      writeState(state);
+    }
+    return {
+      ok: true,
+      mcp_token: user.mcp_token,
+      mcp_url: buildDemoMcpUrl(user.mcp_token),
+      path: `/mcp/hub?token=${encodeURIComponent(user.mcp_token)}`,
+      message: "Unified MCP hub URL ready (Demo).",
+    };
+  },
+
+  async userRotateMcpHub() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, message: "User authentication required." };
+    user.mcp_token = createDemoMcpToken();
+    writeState(state);
+    return {
+      ok: true,
+      mcp_token: user.mcp_token,
+      mcp_url: buildDemoMcpUrl(user.mcp_token),
+      path: `/mcp/hub?token=${encodeURIComponent(user.mcp_token)}`,
+      message: "Unified MCP hub token rotated (Demo).",
+    };
+  },
+
   async userListDevices() {
     const state = readState();
     const user = getCurrentUser(state);
     if (!user) return { ok: false, message: "User authentication required.", devices: [] };
-    const devices = state.devices.filter((d) => d.user_id === user.id);
+    const devices = state.devices
+      .filter((d) => d.user_id === user.id)
+      .map((d) => ({ ...d, nickname: d.nickname || d.name || d.id }));
     return { ok: true, message: `${devices.length} device(s) loaded (Demo).`, devices };
   },
 
-  async userRegisterDevice({ id, name }) {
+  async userRegisterDevice({ id, name, nickname }) {
     const state = readState();
     const user = getCurrentUser(state);
     if (!user) return { ok: false, message: "User authentication required." };
@@ -349,12 +398,28 @@ export const demoWorkspace = {
     if (state.devices.some((d) => d.id === cleanId)) {
       return { ok: false, message: `Device '${cleanId}' already exists.` };
     }
+    const nickCheck = validateDeviceNickname(nickname ?? name ?? cleanId);
+    if (!nickCheck.ok) {
+      return { ok: false, status: 400, message: nickCheck.message };
+    }
+    const cleanNickname = nickCheck.value;
+    const duplicate = owned.some(
+      (d) => (d.nickname || d.name || "").trim().toLowerCase() === cleanNickname.toLowerCase()
+    );
+    if (duplicate) {
+      return {
+        ok: false,
+        status: 409,
+        message: `NicknameConflict: Device nickname "${cleanNickname}" is already in use.`,
+      };
+    }
     const now = new Date().toISOString();
     const device = {
       id: cleanId,
       user_id: user.id,
-      name: (name || cleanId).trim(),
-      hostname: (name || cleanId).trim(),
+      nickname: cleanNickname,
+      name: cleanNickname,
+      hostname: cleanNickname,
       status: "offline",
       was_online: false,
       os: "Windows 11",
@@ -368,12 +433,57 @@ export const demoWorkspace = {
     };
     state.devices.unshift(device);
     writeState(state);
+    const issuedToken = `axd_demo_${Math.random().toString(16).slice(2, 14)}`;
     return {
       ok: true,
-      message: `Device '${cleanId}' registered (Demo).`,
+      message: `Device '${cleanNickname}' registered (Demo).`,
       device,
-      token: `axd_demo_${Math.random().toString(16).slice(2, 14)}`,
+      token: issuedToken,
+      device_token: issuedToken,
     };
+  },
+
+  async userUpdateDevice(deviceId, patch = {}) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, status: 401, message: "User authentication required." };
+    const device = state.devices.find((d) => d.id === deviceId && d.user_id === user.id);
+    if (!device) return { ok: false, status: 404, message: `Device '${deviceId}' not found.` };
+
+    let message = `Device '${deviceId}' updated.`;
+    if (patch.nickname !== undefined) {
+      const nickCheck = validateDeviceNickname(patch.nickname);
+      if (!nickCheck.ok) {
+        return { ok: false, status: 400, message: nickCheck.message };
+      }
+      const cleanNickname = nickCheck.value;
+      const duplicate = state.devices.some(
+        (d) =>
+          d.user_id === user.id &&
+          d.id !== deviceId &&
+          (d.nickname || d.name || "").trim().toLowerCase() === cleanNickname.toLowerCase()
+      );
+      if (duplicate) {
+        return {
+          ok: false,
+          status: 409,
+          message: `NicknameConflict: Device nickname "${cleanNickname}" is already in use.`,
+        };
+      }
+      device.nickname = cleanNickname;
+      device.name = cleanNickname;
+      message = `Nickname saved: "${cleanNickname}"`;
+    }
+
+    if (typeof patch.paused === "boolean") {
+      const pauseRes = await this.userTogglePause(deviceId, patch.paused);
+      if (patch.nickname === undefined) return pauseRes;
+      device.paused = pauseRes.device?.paused ?? patch.paused;
+      device.status = pauseRes.device?.status ?? device.status;
+    }
+
+    writeState(state);
+    return { ok: true, message, device: { ...device } };
   },
 
   async userRotateDeviceToken(deviceId) {
@@ -432,7 +542,16 @@ export const demoWorkspace = {
     const state = readState();
     const user = getCurrentUser(state);
     if (!user) return { ok: false, message: "User authentication required.", logs: [] };
-    const logs = state.logs.filter((l) => l.user_id === user.id);
+    const deviceById = new Map(state.devices.map((d) => [d.id, d]));
+    const logs = state.logs
+      .filter((l) => l.user_id === user.id)
+      .map((l) => {
+        const dev = deviceById.get(l.device_id || l.deviceId);
+        return {
+          ...l,
+          device_nickname: dev?.nickname || dev?.name || l.device_nickname || l.device_id || l.deviceId,
+        };
+      });
     return { ok: true, message: `${logs.length} log entry(ies) loaded.`, logs };
   },
 
@@ -450,6 +569,7 @@ export const demoWorkspace = {
       user_id: user.id,
       deviceId,
       device_id: deviceId,
+      device_nickname: device.nickname || device.name || deviceId,
       tool: "execute_command",
       tool_name: "execute_command",
       command,
@@ -563,6 +683,7 @@ export const demoWorkspace = {
       user_id: user.id,
       deviceId,
       device_id: deviceId,
+      device_nickname: device.nickname || device.name || deviceId,
       tool,
       tool_name: tool,
       command: `${tool} ${JSON.stringify(safeArgs)}`,
@@ -594,6 +715,7 @@ export const demoWorkspace = {
       user_id: user.id,
       deviceId,
       device_id: deviceId,
+      device_nickname: device.nickname || device.name || deviceId,
       tool: "file_chunk",
       tool_name: "file_chunk",
       command: `${files.length} file(s) -> ${remotePath || "default"}`,
@@ -798,10 +920,15 @@ export const demoWorkspace = {
     const state = readState();
     const user = getCurrentUser(state);
     if (user?.role !== "admin") return { ok: false, message: "Administrator authentication required.", logs: [] };
-    const logs = state.logs.map((l) => ({
-      ...l,
-      owner_email: state.users.find((u) => u.id === l.user_id)?.email || l.user_id,
-    }));
+    const deviceById = new Map(state.devices.map((d) => [d.id, d]));
+    const logs = state.logs.map((l) => {
+      const dev = deviceById.get(l.device_id || l.deviceId);
+      return {
+        ...l,
+        device_nickname: dev?.nickname || dev?.name || l.device_nickname || l.device_id || l.deviceId,
+        owner_email: state.users.find((u) => u.id === l.user_id)?.email || l.user_id,
+      };
+    });
     return { ok: true, message: `${logs.length} audit log(s) loaded.`, logs };
   },
 
