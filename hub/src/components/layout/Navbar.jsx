@@ -78,17 +78,6 @@ export function Navbar({
           <Icon name={theme === "dark" ? "sun" : "moon"} size={16} />
         </button>
 
-        {tier === "public" && (
-          <>
-            <Link to="/users/login" className="btn btn--secondary btn--sm">
-              Login
-            </Link>
-            <Link to="/users/register" className="btn btn--primary btn--sm">
-              Register
-            </Link>
-          </>
-        )}
-
         {tier === "users" && (
           <>
             <Link to="/users/files" className="btn btn--primary btn--sm">

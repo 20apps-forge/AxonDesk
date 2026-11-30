@@ -31,3 +31,4 @@ Index of all files in this folder. Update whenever a file is added/removed/renam
 | 2026-11-30 | 3-Tier Scope Lock — `/`, `/users/*`, `/admin/*` routing, multi-user SQLite isolation, SPA `_redirects` | `ARCHITECTURE.md`, `CLOUDFLARE_PAGES.md`, `MANIFEST.md` |
 | 2026-11-30 | Baseline Freeze — full forensic audit and verified baseline snapshot | `BASELINE.md`, `MANIFEST.md` |
 | 2026-11-30 | Initial Setup Gate — atomic `/setup` admin setup flow and launch gate | `ARCHITECTURE.md`, `BASELINE.md`, `MANIFEST.md` |
+| 2026-11-30 | Public Homepage (`/`) Product UI Upgrade — single header auth action bar, isolated admin route, 3-step pipeline, MCP endpoint & desktop release cards, guardrails matrix | `BASELINE.md`, `MANIFEST.md` |

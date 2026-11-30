@@ -9,7 +9,7 @@ export function PublicLayout({ children, online = true }) {
       <main className="main main--public">
         <div className="main__inner">{children}</div>
       </main>
-      <Footer />
+      <Footer tier="public" />
     </div>
   );
 }

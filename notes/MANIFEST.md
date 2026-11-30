@@ -12,3 +12,4 @@ Index of all development-time notes. Update whenever a note is added/removed.
 | `2026-11-30-baseline-freeze.md` | 2026-11-30 | Full forensic audit and frozen project baseline (`project/BASELINE.md`) |
 | `2026-11-30-initial-setup-gate.md` | 2026-11-30 | Atomic first-time admin setup flow (`/setup`) and public launch gate |
 | `2026-11-30-auth-mode-separation.md` | 2026-11-30 | Scope-locked Dev/Demo vs Production SQLite auth mode separation |
+| `2026-11-30-public-homepage-ui.md` | 2026-11-30 | Upgraded `/` public homepage to compact product UI with zero duplicate auth/admin links |
