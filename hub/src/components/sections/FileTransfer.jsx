@@ -1,26 +1,28 @@
 import { useState } from "react";
-import { Button, Card, Dropzone, Form, Input, Table, Text } from "../ui";
+import { Button, Card, Dropzone, Form, Input, Select, Table, Text } from "../ui";
 import { toast } from "../../lib/toast";
 
-/**
- * File transfer skeleton. `onSend` is injected by the page/backend layer.
- * RULE: toast messages must be the EXACT backend/agent response — never generic.
- */
 export function FileTransfer({ devices = [], onSend, sending = false }) {
   const [deviceId, setDeviceId] = useState("");
   const [remotePath, setRemotePath] = useState("");
   const [files, setFiles] = useState([]);
 
+  const selectedDeviceId = deviceId || devices[0]?.id || "";
+
   const handleSend = async () => {
-    if (!deviceId || files.length === 0) {
+    if (!selectedDeviceId || files.length === 0) {
       toast.warning("Select a device and at least one file.");
       return;
     }
     try {
-      const result = await onSend?.({ deviceId, remotePath, files });
+      const result = await onSend?.({
+        deviceId: selectedDeviceId,
+        remotePath: remotePath.trim(),
+        files,
+      });
       const message = result?.message ?? result?.error ?? "Transfer request completed.";
       if (result && result.ok === false) toast.error(message);
-      else toast.report({ action: "file.push", deviceId, status: "ok", message });
+      else toast.report({ action: "file.push", deviceId: selectedDeviceId, status: "ok", message });
     } catch (err) {
       toast.error(err?.message ?? String(err));
     }
@@ -30,14 +32,27 @@ export function FileTransfer({ devices = [], onSend, sending = false }) {
     <Card title="File transfer" padding="sm">
       <Form onSubmit={handleSend}>
         <Form.Row>
-          <Input
-            label="Device"
-            size="sm"
-            value={deviceId}
-            onChange={(e) => setDeviceId(e.target.value)}
-            placeholder="Device ID"
-            required
-          />
+          {devices.length > 0 ? (
+            <Select
+              label="Device"
+              size="sm"
+              value={selectedDeviceId}
+              onChange={(e) => setDeviceId(e.target.value)}
+              options={devices.map((d) => ({
+                value: d.id,
+                label: `${d.name || d.id} (${d.status})`,
+              }))}
+            />
+          ) : (
+            <Input
+              label="Device"
+              size="sm"
+              value={deviceId}
+              onChange={(e) => setDeviceId(e.target.value)}
+              placeholder="Device ID"
+              required
+            />
+          )}
           <Input
             label="Remote path"
             size="sm"
@@ -52,7 +67,12 @@ export function FileTransfer({ devices = [], onSend, sending = false }) {
           disabled={sending}
         />
         <Form.Actions>
-          <Button variant="primary" type="submit" loading={sending} disabled={!deviceId || files.length === 0}>
+          <Button
+            variant="primary"
+            type="submit"
+            loading={sending}
+            disabled={!selectedDeviceId || files.length === 0}
+          >
             Send
           </Button>
         </Form.Actions>

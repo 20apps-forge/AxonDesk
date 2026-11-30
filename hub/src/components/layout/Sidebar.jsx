@@ -1,34 +1,48 @@
 import { Link, useLocation } from "../../router/AppRouter";
 import { Icon, Text } from "../ui";
 import { cn } from "../../lib/cn";
+import { isNavItemActive } from "../../lib/routingLogic";
 
-const NAV_ITEMS = [
-  { to: "/", label: "Dashboard", icon: "dashboard" },
-  { to: "/devices", label: "Devices", icon: "devices" },
-  { to: "/files", label: "Files", icon: "files" },
-  { to: "/logs", label: "Command logs", icon: "logs" },
-  { to: "/settings", label: "Settings", icon: "settings" },
-];
-
-function isActive(pathname, to) {
-  return to === "/" ? pathname === "/" : pathname === to || pathname.startsWith(to + "/");
-}
-
-export function Sidebar() {
+export function Sidebar({
+  items = [],
+  label = "Navigate",
+  open = false,
+  onClose,
+}) {
   const { pathname } = useLocation();
+  const mobileItems = items.slice(0, 5);
+
   return (
-    <aside className="sidebar">
-      <div className="sidebar__label">Navigate</div>
-      {NAV_ITEMS.map((item) => (
-        <Link
-          key={item.to}
-          to={item.to}
-          className={cn("nav-item", isActive(pathname, item.to) && "nav-item--active")}
-        >
-          <Icon name={item.icon} size={15} />
-          <Text as="span" variant="body">{item.label}</Text>
-        </Link>
-      ))}
-    </aside>
+    <>
+      {open && <div className="sidebar-backdrop" onClick={onClose} aria-hidden="true" />}
+
+      <aside className={cn("sidebar", open && "sidebar--open")}>
+        <div className="sidebar__label">{label}</div>
+        {items.map((item) => (
+          <Link
+            key={item.to}
+            to={item.to}
+            onClick={onClose}
+            className={cn("nav-item", isNavItemActive(pathname, item.to) && "nav-item--active")}
+          >
+            <Icon name={item.icon} size={15} />
+            <Text as="span" variant="body">{item.label}</Text>
+          </Link>
+        ))}
+      </aside>
+
+      <nav className="bottom-nav">
+        {mobileItems.map((item) => (
+          <Link
+            key={item.to}
+            to={item.to}
+            className={cn("bottom-nav__item", isNavItemActive(pathname, item.to) && "bottom-nav__item--active")}
+          >
+            <Icon name={item.icon} size={18} />
+            <span>{item.shortLabel || item.label}</span>
+          </Link>
+        ))}
+      </nav>
+    </>
   );
 }

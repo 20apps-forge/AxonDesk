@@ -1,25 +1,16 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "axondesk-hub",
-  "main": "worker/index.ts",
-  "compatibility_date": "2025-11-01",
+  "name": "axondesk",
+  "pages_build_output_dir": "dist",
+  "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
-  "assets": {
-    "directory": "./dist",
-    "not_found_handling": "single-page-application"
-  },
   "durable_objects": {
     "bindings": [
       {
         "name": "HUB_DO",
-        "class_name": "AxonHubDO"
+        "class_name": "AxonHubDO",
+        "script_name": "axondesk-hub-do"
       }
     ]
-  },
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_sqlite_classes": ["AxonHubDO"]
-    }
-  ]
+  }
 }

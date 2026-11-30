@@ -14,6 +14,7 @@
   --bg-hover: #eef0f3;
   --bg-subtle: #f8f9fb;
   --border-color: #d9dce1;
+  --border: var(--border-color);
   --border-color-strong: #b8bdc7;
 
   /* Text */
@@ -48,6 +49,7 @@
   --bg-hover: #262a33;
   --bg-subtle: #1e222a;
   --border-color: #2e333d;
+  --border: var(--border-color);
   --border-color-strong: #3d434f;
 
   --text-primary: #e6e8ec;

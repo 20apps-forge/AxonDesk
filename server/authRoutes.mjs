@@ -1,0 +1,266 @@
+import { Hono } from "hono";
+
+const SESSION_COOKIE = "axondesk_session";
+
+function parseCookies(cookieHeader) {
+  const map = {};
+  if (!cookieHeader) return map;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        map[key] = decodeURIComponent(val);
+      } catch {
+        map[key] = val;
+      }
+    }
+  }
+  return map;
+}
+
+function extractToken(c) {
+  const authHeader = c.req.header("authorization") || "";
+  if (authHeader.toLowerCase().startsWith("bearer ")) {
+    const token = authHeader.slice(7).trim();
+    if (token) return token;
+  }
+  const cookies = parseCookies(c.req.header("cookie"));
+  return cookies[SESSION_COOKIE] || null;
+}
+
+function isTrustedRequestContext(c) {
+  const proto = (c.req.header("x-forwarded-proto") || "").toLowerCase();
+  const host = (c.req.header("x-forwarded-host") || c.req.header("host") || "").toLowerCase();
+  const hostname = host.split(":")[0];
+  return proto === "https" || c.req.url.startsWith("https://") || hostname === "localhost" || hostname === "127.0.0.1";
+}
+
+function setSessionCookie(c, token) {
+  const parts = [
+    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    "Max-Age=604800",
+  ];
+  if (isTrustedRequestContext(c)) {
+    parts.push("SameSite=None", "Secure", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  c.header("Set-Cookie", parts.join("; "));
+}
+
+function clearSessionCookie(c) {
+  const parts = [
+    `${SESSION_COOKIE}=`,
+    "Path=/",
+    "HttpOnly",
+    "Max-Age=0",
+  ];
+  if (isTrustedRequestContext(c)) {
+    parts.push("SameSite=None", "Secure", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  c.header("Set-Cookie", parts.join("; "));
+}
+
+function verifySameOriginOrHeader(c) {
+  const customHeader = c.req.header("x-requested-with");
+  const origin = c.req.header("origin");
+  const host = c.req.header("x-forwarded-host") || c.req.header("host");
+
+  if (origin && host) {
+    try {
+      const originHost = new URL(origin).host;
+      if (originHost !== host) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (!origin && !customHeader && !c.req.header("authorization")) {
+    return false;
+  }
+  return true;
+}
+
+export function createAuthRoutes(authDb) {
+  const router = new Hono();
+
+  router.use("*", async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    if (c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS") {
+      if (!verifySameOriginOrHeader(c)) {
+        return c.json({ ok: false, message: "Cross-origin state mutation blocked." }, 403);
+      }
+    }
+    await next();
+  });
+
+  router.get("/status", (c) => {
+    const token = extractToken(c);
+    const user = token ? authDb.verifySession(token) : null;
+    return c.json({ ok: true, ...authDb.getStatus(), authenticated: Boolean(user), user });
+  });
+
+  router.post("/bootstrap", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.bootstrapAdmin({
+      name: body.name,
+      email: body.email,
+      password: body.password,
+      adminKey: body.adminKey,
+    });
+    if (!result.ok) {
+      return c.json({ ok: false, message: result.message }, result.status);
+    }
+    setSessionCookie(c, result.token);
+    return c.json(
+      { ok: true, message: result.message, user: result.user, token: result.token },
+      result.status
+    );
+  });
+
+  router.post("/login", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.login({ email: body.email, password: body.password });
+    if (!result.ok) {
+      return c.json({ ok: false, message: result.message }, result.status);
+    }
+    setSessionCookie(c, result.token);
+    return c.json(
+      { ok: true, message: result.message, user: result.user, token: result.token },
+      200
+    );
+  });
+
+  router.post("/register", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.registerUser({
+      name: body.name,
+      email: body.email,
+      password: body.password,
+    });
+    if (!result.ok) {
+      return c.json({ ok: false, message: result.message }, result.status);
+    }
+    setSessionCookie(c, result.token);
+    return c.json(
+      { ok: true, message: result.message, user: result.user, token: result.token },
+      result.status
+    );
+  });
+
+  router.post("/logout", (c) => {
+    const token = extractToken(c);
+    if (token) {
+      authDb.revokeSession(token);
+    }
+    clearSessionCookie(c);
+    return c.json({ ok: true, message: "Signed out." });
+  });
+
+  router.get("/me", (c) => {
+    const token = extractToken(c);
+    const user = authDb.verifySession(token);
+    if (!user) {
+      return c.json({ ok: false, message: "Authentication required." }, 401);
+    }
+    return c.json({ ok: true, user });
+  });
+
+  router.post("/password", async (c) => {
+    const token = extractToken(c);
+    const user = authDb.verifySession(token);
+    if (!user) {
+      return c.json({ ok: false, message: "Authentication required." }, 401);
+    }
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.changeOwnPassword(user.id, {
+      currentPassword: body.currentPassword,
+      newPassword: body.newPassword,
+    });
+    return c.json({ ok: result.ok, message: result.message }, result.status);
+  });
+
+  router.get("/users", (c) => {
+    const token = extractToken(c);
+    const actor = authDb.verifySession(token);
+    if (!actor) return c.json({ ok: false, message: "Authentication required." }, 401);
+    if (actor.role !== "admin") {
+      return c.json({ ok: false, message: "Admin privileges required." }, 403);
+    }
+    return c.json({ ok: true, users: authDb.listUsers() });
+  });
+
+  router.post("/users", async (c) => {
+    const token = extractToken(c);
+    const actor = authDb.verifySession(token);
+    if (!actor) return c.json({ ok: false, message: "Authentication required." }, 401);
+    if (actor.role !== "admin") {
+      return c.json({ ok: false, message: "Admin privileges required." }, 403);
+    }
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.adminCreateUser({
+      name: body.name,
+      email: body.email,
+      password: body.password,
+      role: body.role || "user",
+    });
+    if (!result.ok) {
+      return c.json({ ok: false, message: result.message }, result.status);
+    }
+    return c.json({ ok: true, message: result.message, user: result.user }, result.status);
+  });
+
+  router.patch("/users/:id", async (c) => {
+    const token = extractToken(c);
+    const actor = authDb.verifySession(token);
+    if (!actor) return c.json({ ok: false, message: "Authentication required." }, 401);
+    if (actor.role !== "admin") {
+      return c.json({ ok: false, message: "Admin privileges required." }, 403);
+    }
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.adminUpdateUser(actor, c.req.param("id"), body);
+    if (!result.ok) {
+      return c.json({ ok: false, message: result.message }, result.status);
+    }
+    return c.json({ ok: true, message: result.message, user: result.user }, result.status);
+  });
+
+  router.delete("/users/:id", (c) => {
+    const token = extractToken(c);
+    const actor = authDb.verifySession(token);
+    if (!actor) return c.json({ ok: false, message: "Authentication required." }, 401);
+    if (actor.role !== "admin") {
+      return c.json({ ok: false, message: "Admin privileges required." }, 403);
+    }
+    const result = authDb.adminDeleteUser(actor, c.req.param("id"));
+    return c.json({ ok: result.ok, message: result.message }, result.status);
+  });
+
+  return router;
+}

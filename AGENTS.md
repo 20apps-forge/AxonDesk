@@ -30,17 +30,20 @@ These rules are **mandatory and permanent**. Every generated file must comply. D
 - Mobile/PWA: full PWA support (`manifest.webmanifest`, `sw.js`, meta tags). Mobile viewports adapt to a native app layout — collapsible drawer / bottom bar navigation, touch-friendly compact controls.
 - A global reusable `Dropzone.jsx` in `src/components/ui/` provides drag-and-drop file uploads to connected desktops.
 
-### F. Unique URL Routing & Reload Persistence
-- URL router at `src/router/AppRouter.jsx`: every page, inner page, and device view has a unique URL path (`/devices`, `/devices/:id`, `/files`, `/logs`, `/settings`, etc.).
-- Reloading or refreshing on ANY inner page MUST keep the user on that exact route — never redirect to home.
+### F. Scope-Locked 3-Tier URL Routing & Reload Persistence
+- URL router at `src/router/AppRouter.jsx` + `hub/public/_redirects` enforces 3 strictly isolated route tiers:
+  - **`/` (Public Entry):** Compact public status, capabilities, and Login (`/users/login`) / Register (`/users/register`) entry.
+  - **`/users/*` (User Workspace):** `/users/login`, `/users/register`, `/users/`, `/users/dashboard`, `/users/devices`, `/users/devices/:id`, `/users/files`, `/users/logs`, `/users/settings`.
+  - **`/admin/*` (Admin Control Panel):** `/admin/login`, `/admin/`, `/admin/dashboard`, `/admin/users`, `/admin/devices`, `/admin/logs`, `/admin/settings`.
+- Reloading or refreshing on ANY inner page MUST keep the user/admin on that exact route — never redirect to `/`.
 
 ### G. Toast Notifications & Exact Result Reporting
 - Every user action, file transfer, or remote command triggers a non-intrusive global `Toast.jsx` notification and logs an exact execution report.
 - Always display the EXACT, unmodified success/warning/error message returned by the backend or desktop agent. Never mask errors with generic messages.
 
 ## 2. Stack & Structure
-- Frontend: React (Vite) PWA in `hub/src/` — component-driven, zero page CSS.
-- Edge backend: Hono + TypeScript on Cloudflare Workers with SQLite Durable Object (`hub/worker/`).
+- Frontend: React (Vite) PWA in `hub/src/` — component-driven, zero page CSS, 3-tier layout/pages (`public/`, `users/`, `admin/`).
+- Edge backend: Cloudflare Pages Functions (`hub/functions/` with Hono + TypeScript) + Companion SQLite Durable Object Worker (`hub/do-worker/`).
 - Desktop agent: Python 3.12 + Nuitka → `AxonDesk.exe` (`agent/`).
 - Frozen contracts live in `project/` (`MISSION_AND_FEATURES.md`, `ARCHITECTURE.md`, `UI_DESIGN_SYSTEM.md`) — implement to spec, update docs with every change.
 

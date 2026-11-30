@@ -1,0 +1,629 @@
+/**
+ * Dev-only simulation store (ONLY imported when import.meta.env.DEV === true).
+ * Tree-shaken completely out of production `hub/dist/` bundles.
+ */
+
+const STORE_KEY = "axondesk.dev.workspace.v1";
+const SESSION_KEY = "axondesk.dev.session.v1";
+
+function createSeedState() {
+  const now = new Date().toISOString();
+  return {
+    users: [
+      {
+        id: "demo-user-1",
+        name: "Demo Operator",
+        email: "user@axondesk.local",
+        password: "UserDemo#2026",
+        role: "user",
+        status: "active",
+        active: true,
+        max_devices: 5,
+        created_at: "2026-11-30T00:00:00.000Z",
+      },
+    ],
+    devices: [
+      {
+        id: "pc-office-01",
+        user_id: "demo-user-1",
+        name: "Office-Workstation",
+        hostname: "Office-Workstation",
+        status: "online",
+        os: "Windows 11 Pro",
+        os_info: "Windows 11 Pro",
+        cpu_percent: 14.2,
+        ram_percent: 42.5,
+        ram_used_mb: 6963,
+        ram_total_mb: 16384,
+        lastSeen: now,
+        last_seen: now,
+        paused: false,
+        created_at: "2026-11-30T00:00:00.000Z",
+      },
+      {
+        id: "pc-build-02",
+        user_id: "demo-admin-1",
+        name: "Build-Runner",
+        hostname: "Build-Runner",
+        status: "offline",
+        os: "Windows 11 Enterprise",
+        os_info: "Windows 11 Enterprise",
+        cpu_percent: 0,
+        ram_percent: 0,
+        ram_used_mb: 0,
+        ram_total_mb: 32768,
+        lastSeen: "2026-11-30T04:15:00.000Z",
+        last_seen: "2026-11-30T04:15:00.000Z",
+        paused: false,
+        created_at: "2026-11-30T00:00:00.000Z",
+      },
+    ],
+    logs: [
+      {
+        id: 1,
+        time: now,
+        created_at: now,
+        user_id: "demo-user-1",
+        deviceId: "pc-office-01",
+        device_id: "pc-office-01",
+        tool: "get_system_info",
+        tool_name: "get_system_info",
+        command: "get_system_info",
+        summary: "get_system_info {}",
+        status: "ok",
+        ok: true,
+        duration_ms: 42,
+        message: "Telemetry synced.",
+        output: "Windows 11 Pro | CPU 14.2% | RAM 42.5%",
+      },
+    ],
+    settings: {
+      setup_completed: "false",
+      registration_enabled: "true",
+      default_max_ram: "85",
+      default_max_cpu: "90",
+      default_timeout_sec: "15",
+    },
+  };
+}
+
+function readState() {
+  try {
+    const raw = sessionStorage.getItem(STORE_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  const seed = createSeedState();
+  writeState(seed);
+  return seed;
+}
+
+function writeState(state) {
+  try {
+    sessionStorage.setItem(STORE_KEY, JSON.stringify(state));
+  } catch {}
+}
+
+function readSessionId() {
+  try {
+    return sessionStorage.getItem(SESSION_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSessionId(id) {
+  try {
+    if (id) sessionStorage.setItem(SESSION_KEY, id);
+    else sessionStorage.removeItem(SESSION_KEY);
+  } catch {}
+}
+
+function sanitizeUser(u, state) {
+  if (!u) return null;
+  const { password: _pw, ...rest } = u;
+  const deviceCount = state.devices.filter((d) => d.user_id === u.id).length;
+  return { ...rest, active: u.status === "active", device_count: deviceCount };
+}
+
+function getCurrentUser(state) {
+  const uid = readSessionId();
+  if (!uid) return null;
+  const user = state.users.find((u) => u.id === uid && u.status === "active");
+  return user || null;
+}
+
+export const demoWorkspace = {
+  async getSetupStatus() {
+    const state = readState();
+    const adminCount = state.users.filter((u) => u.role === "admin").length;
+    const initialized = state.settings.setup_completed === "true" || adminCount > 0;
+    return { ok: true, initialized };
+  },
+
+  async completeInitialSetup({ email, password }) {
+    const state = readState();
+    const adminCount = state.users.filter((u) => u.role === "admin").length;
+    if (state.settings.setup_completed === "true" || adminCount > 0) {
+      return { ok: false, message: "Initial admin setup is already completed." };
+    }
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    const cleanPassword = String(password || "");
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { ok: false, message: "Enter a valid email address." };
+    }
+    if (cleanPassword.length < 8) {
+      return { ok: false, message: "Password must be at least 8 characters." };
+    }
+    const localPart = cleanEmail.split("@")[0]?.trim() || "Administrator";
+    const created = {
+      id: `demo-admin-${Date.now()}`,
+      name: localPart.length >= 2 ? localPart.slice(0, 80) : "Administrator",
+      email: cleanEmail,
+      password: cleanPassword,
+      role: "admin",
+      status: "active",
+      active: true,
+      max_devices: 25,
+      created_at: new Date().toISOString(),
+    };
+    state.users.unshift(created);
+    state.settings.setup_completed = "true";
+    writeState(state);
+    writeSessionId(created.id);
+    return {
+      ok: true,
+      message: "Admin account created. System is now live.",
+      user: sanitizeUser(created, state),
+      sessionToken: "demo-admin-session",
+    };
+  },
+
+  async getPublicStatus() {
+    const state = readState();
+    const activeAgents = state.devices.filter((d) => d.status === "online" && !d.paused).length;
+    return {
+      ok: true,
+      service: "online",
+      active_agents: activeAgents,
+      total_devices: state.devices.length,
+      registration_enabled: state.settings.registration_enabled !== "false",
+    };
+  },
+
+  async getSession() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) {
+      writeSessionId("");
+      return { ok: false, user: null, mode: "demo" };
+    }
+    return { ok: true, user: sanitizeUser(user, state), mode: "demo" };
+  },
+
+  async loginUser({ email, password }) {
+    const clean = String(email || "").trim().toLowerCase();
+    const state = readState();
+    const user = state.users.find((u) => u.email === clean);
+    if (!user || user.password !== password) {
+      return { ok: false, message: "Invalid demo email or password." };
+    }
+    if (user.status !== "active") {
+      return { ok: false, message: "Account is suspended by administrator." };
+    }
+    writeSessionId(user.id);
+    return {
+      ok: true,
+      message: `Signed in as ${user.email} (Demo).`,
+      user: sanitizeUser(user, state),
+    };
+  },
+
+  async registerUser({ name, email, password }) {
+    const state = readState();
+    const adminCount = state.users.filter((u) => u.role === "admin").length;
+    if (state.settings.setup_completed !== "true" && adminCount === 0) {
+      return { ok: false, message: "Initial admin setup must be completed first." };
+    }
+    if (state.settings.registration_enabled === "false") {
+      return { ok: false, message: "Registration is currently disabled by administrator." };
+    }
+    const cleanName = String(name || "").trim();
+    const cleanEmail = String(email || "").trim().toLowerCase();
+    if (cleanName.length < 2) return { ok: false, message: "Name must be at least 2 characters." };
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return { ok: false, message: "Enter a valid email address." };
+    }
+    if (String(password || "").length < 8) {
+      return { ok: false, message: "Password must be at least 8 characters." };
+    }
+    if (state.users.some((u) => u.email === cleanEmail)) {
+      return { ok: false, message: "An account with this email already exists." };
+    }
+    const created = {
+      id: `demo-${Date.now()}`,
+      name: cleanName,
+      email: cleanEmail,
+      password,
+      role: "user",
+      status: "active",
+      active: true,
+      max_devices: 5,
+      created_at: new Date().toISOString(),
+    };
+    state.users.unshift(created);
+    writeState(state);
+    writeSessionId(created.id);
+    return {
+      ok: true,
+      message: `Demo account created for ${created.email}.`,
+      user: sanitizeUser(created, state),
+    };
+  },
+
+  async loginAdmin({ adminKey, email, password }) {
+    const state = readState();
+    if (adminKey && String(adminKey).trim() === "axondesk-demo-admin") {
+      const admin = state.users.find((u) => u.role === "admin" && u.status === "active");
+      if (admin) {
+        writeSessionId(admin.id);
+        return {
+          ok: true,
+          message: `Demo admin session active for ${admin.email}.`,
+          user: sanitizeUser(admin, state),
+        };
+      }
+    }
+    const clean = String(email || "").trim().toLowerCase();
+    const admin = state.users.find((u) => u.email === clean);
+    if (!admin || admin.password !== password) {
+      return { ok: false, message: "Invalid demo administrator credentials." };
+    }
+    if (admin.role !== "admin") {
+      return { ok: false, message: "Administrator privileges required." };
+    }
+    if (admin.status !== "active") {
+      return { ok: false, message: "Administrator account is suspended." };
+    }
+    writeSessionId(admin.id);
+    return {
+      ok: true,
+      message: `Admin session active for ${admin.email} (Demo).`,
+      user: sanitizeUser(admin, state),
+    };
+  },
+
+  async logout() {
+    writeSessionId("");
+    return { ok: true, message: "Signed out (Demo)." };
+  },
+
+  async updateProfile({ name, currentPassword, newPassword }) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, message: "Authentication required." };
+    if (name && name.trim().length >= 2) user.name = name.trim();
+    if (newPassword) {
+      if (user.password !== currentPassword) {
+        return { ok: false, message: "Current password is incorrect." };
+      }
+      if (newPassword.length < 8) {
+        return { ok: false, message: "Password must be at least 8 characters." };
+      }
+      user.password = newPassword;
+    }
+    writeState(state);
+    return { ok: true, message: "Profile updated (Demo).", user: sanitizeUser(user, state) };
+  },
+
+  // --- User Workspace ---
+  async userListDevices() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, message: "User authentication required.", devices: [] };
+    const devices = state.devices.filter((d) => d.user_id === user.id);
+    return { ok: true, message: `${devices.length} device(s) loaded (Demo).`, devices };
+  },
+
+  async userRegisterDevice({ id, name }) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, message: "User authentication required." };
+    const owned = state.devices.filter((d) => d.user_id === user.id);
+    if (owned.length >= user.max_devices) {
+      return { ok: false, message: `Device quota exceeded (max ${user.max_devices} devices).` };
+    }
+    const cleanId = (id || `pc-${Math.random().toString(16).slice(2, 8)}`).trim();
+    if (state.devices.some((d) => d.id === cleanId)) {
+      return { ok: false, message: `Device '${cleanId}' already exists.` };
+    }
+    const now = new Date().toISOString();
+    const device = {
+      id: cleanId,
+      user_id: user.id,
+      name: (name || cleanId).trim(),
+      hostname: (name || cleanId).trim(),
+      status: "offline",
+      os: "Windows 11",
+      os_info: "Windows 11",
+      cpu_percent: null,
+      ram_percent: null,
+      lastSeen: null,
+      last_seen: null,
+      paused: false,
+      created_at: now,
+    };
+    state.devices.unshift(device);
+    writeState(state);
+    return {
+      ok: true,
+      message: `Device '${cleanId}' registered (Demo).`,
+      device,
+      token: `axd_demo_${Math.random().toString(16).slice(2, 14)}`,
+    };
+  },
+
+  async userRotateDeviceToken(deviceId) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    const device = state.devices.find((d) => d.id === deviceId && d.user_id === user?.id);
+    if (!device) return { ok: false, message: `Device '${deviceId}' not found.` };
+    return {
+      ok: true,
+      message: `Rotated token for '${deviceId}' (Demo).`,
+      deviceId,
+      token: `axd_demo_${Math.random().toString(16).slice(2, 14)}`,
+    };
+  },
+
+  async userTogglePause(deviceId, paused) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    const device = state.devices.find((d) => d.id === deviceId && d.user_id === user?.id);
+    if (!device) return { ok: false, message: `Device '${deviceId}' not found.` };
+    device.paused = Boolean(paused);
+    device.status = device.paused ? "paused" : "online";
+    writeState(state);
+    return {
+      ok: true,
+      message: device.paused
+        ? `Device '${deviceId}' paused (Demo).`
+        : `Device '${deviceId}' resumed (Demo).`,
+      device,
+    };
+  },
+
+  async userDeleteDevice(deviceId) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    const idx = state.devices.findIndex((d) => d.id === deviceId && d.user_id === user?.id);
+    if (idx === -1) return { ok: false, message: `Device '${deviceId}' not found.` };
+    state.devices.splice(idx, 1);
+    writeState(state);
+    return { ok: true, message: `Device '${deviceId}' removed (Demo).` };
+  },
+
+  async userListLogs() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, message: "User authentication required.", logs: [] };
+    const logs = state.logs.filter((l) => l.user_id === user.id);
+    return { ok: true, message: `${logs.length} log entry(ies) loaded.`, logs };
+  },
+
+  async userRunCommand({ deviceId, command }) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    const device = state.devices.find((d) => d.id === deviceId && d.user_id === user?.id);
+    if (!device) return { ok: false, message: `Device '${deviceId}' not found.` };
+    if (device.paused) return { ok: false, message: `Device '${deviceId}' is paused.` };
+    const now = new Date().toISOString();
+    const entry = {
+      id: Date.now(),
+      time: now,
+      created_at: now,
+      user_id: user.id,
+      deviceId,
+      device_id: deviceId,
+      tool: "execute_command",
+      tool_name: "execute_command",
+      command,
+      summary: command,
+      status: device.status === "online" ? "ok" : "error",
+      ok: device.status === "online",
+      duration_ms: 18,
+      message:
+        device.status === "online"
+          ? `exit code 0 (Demo)`
+          : `Device '${deviceId}' is offline.`,
+      output:
+        device.status === "online"
+          ? `[demo stdout] ${command} -> OK`
+          : `Device '${deviceId}' is offline.`,
+    };
+    state.logs.unshift(entry);
+    writeState(state);
+    return { ok: entry.ok, message: entry.message, data: { output: entry.output } };
+  },
+
+  async userInvokeTool({ deviceId, tool, args }) {
+    return this.userRunCommand({
+      deviceId,
+      command: `${tool} ${JSON.stringify(args || {})}`,
+    });
+  },
+
+  async userPushFiles({ deviceId, remotePath, files }) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    const device = state.devices.find((d) => d.id === deviceId && d.user_id === user?.id);
+    if (!device) return { ok: false, message: `Device '${deviceId}' not found.` };
+    if (device.paused) return { ok: false, message: `Device '${deviceId}' is paused.` };
+    if (device.status !== "online") {
+      return { ok: false, message: `Device '${deviceId}' is offline.` };
+    }
+    const now = new Date().toISOString();
+    state.logs.unshift({
+      id: Date.now(),
+      time: now,
+      created_at: now,
+      user_id: user.id,
+      deviceId,
+      device_id: deviceId,
+      tool: "file_chunk",
+      tool_name: "file_chunk",
+      command: `${files.length} file(s) -> ${remotePath || "default"}`,
+      summary: `${files.length} file(s)`,
+      status: "ok",
+      ok: true,
+      duration_ms: 35,
+      message: `All ${files.length} file(s) transferred (Demo).`,
+      output: files.map((f) => f.name).join(", "),
+    });
+    writeState(state);
+    return { ok: true, message: `All ${files.length} file(s) transferred (Demo).` };
+  },
+
+  // --- Admin Panel ---
+  async adminGetStats() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (user?.role !== "admin") return { ok: false, message: "Administrator authentication required." };
+    return {
+      ok: true,
+      stats: {
+        total_users: state.users.length,
+        active_agents: state.devices.filter((d) => d.status === "online").length,
+        total_devices: state.devices.length,
+        total_calls: state.logs.length,
+        system_health: "healthy",
+      },
+    };
+  },
+
+  async adminListUsers() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (user?.role !== "admin") return { ok: false, message: "Administrator authentication required.", users: [] };
+    return {
+      ok: true,
+      message: `${state.users.length} user(s) loaded.`,
+      users: state.users.map((u) => sanitizeUser(u, state)),
+    };
+  },
+
+  async adminUpdateUser(targetId, patch) {
+    const state = readState();
+    const actor = getCurrentUser(state);
+    if (actor?.role !== "admin") return { ok: false, message: "Administrator authentication required." };
+    const target = state.users.find((u) => u.id === targetId);
+    if (!target) return { ok: false, message: "User not found." };
+    if (patch.status === "active" || patch.status === "suspended") {
+      if (target.id === actor.id && patch.status === "suspended") {
+        return { ok: false, message: "Cannot suspend your own active admin account." };
+      }
+      target.status = patch.status;
+      target.active = patch.status === "active";
+    }
+    if (typeof patch.max_devices === "number") {
+      target.max_devices = Math.max(0, Math.min(500, Math.floor(patch.max_devices)));
+    }
+    writeState(state);
+    return { ok: true, message: `Updated ${target.email} (Demo).`, user: sanitizeUser(target, state) };
+  },
+
+  async adminListDevices() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (user?.role !== "admin") return { ok: false, message: "Administrator authentication required.", devices: [] };
+    const devices = state.devices.map((d) => ({
+      ...d,
+      owner_email: state.users.find((u) => u.id === d.user_id)?.email || d.user_id,
+    }));
+    return { ok: true, message: `${devices.length} fleet device(s) loaded.`, devices };
+  },
+
+  async adminKillDevice(deviceId, paused) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (user?.role !== "admin") return { ok: false, message: "Administrator authentication required." };
+    const device = state.devices.find((d) => d.id === deviceId);
+    if (!device) return { ok: false, message: `Device '${deviceId}' not found.` };
+    const nextPaused = typeof paused === "boolean" ? paused : true;
+    device.paused = nextPaused;
+    device.status = nextPaused ? "paused" : "offline";
+    const now = new Date().toISOString();
+    state.logs.unshift({
+      id: Date.now(),
+      time: now,
+      created_at: now,
+      user_id: device.user_id,
+      owner_email: state.users.find((u) => u.id === device.user_id)?.email || device.user_id,
+      deviceId,
+      device_id: deviceId,
+      tool: "admin.kill",
+      tool_name: "admin.kill",
+      command: nextPaused ? "Emergency pause + force disconnect" : "Admin resumed device",
+      summary: nextPaused ? "Emergency pause + force disconnect" : "Admin resumed device",
+      status: "ok",
+      ok: true,
+      duration_ms: 0,
+      message: nextPaused
+        ? `Emergency kill executed on '${deviceId}' (Demo).`
+        : `Device '${deviceId}' resumed by admin (Demo).`,
+      output: "",
+    });
+    writeState(state);
+    return {
+      ok: true,
+      message: nextPaused
+        ? `Emergency kill executed on '${deviceId}' (Demo).`
+        : `Device '${deviceId}' resumed by admin (Demo).`,
+      device,
+    };
+  },
+
+  async adminListLogs() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (user?.role !== "admin") return { ok: false, message: "Administrator authentication required.", logs: [] };
+    const logs = state.logs.map((l) => ({
+      ...l,
+      owner_email: state.users.find((u) => u.id === l.user_id)?.email || l.user_id,
+    }));
+    return { ok: true, message: `${logs.length} audit log(s) loaded.`, logs };
+  },
+
+  async adminGetSettings() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (user?.role !== "admin") return { ok: false, message: "Administrator authentication required." };
+    return { ok: true, settings: { ...state.settings } };
+  },
+
+  async adminUpdateSettings(patch) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (user?.role !== "admin") return { ok: false, message: "Administrator authentication required." };
+    if (patch.registration_enabled !== undefined) {
+      state.settings.registration_enabled =
+        patch.registration_enabled === false || patch.registration_enabled === "false"
+          ? "false"
+          : "true";
+    }
+    if (patch.default_max_ram !== undefined) {
+      state.settings.default_max_ram = String(patch.default_max_ram);
+    }
+    if (patch.default_max_cpu !== undefined) {
+      state.settings.default_max_cpu = String(patch.default_max_cpu);
+    }
+    if (patch.default_timeout_sec !== undefined) {
+      state.settings.default_timeout_sec = String(patch.default_timeout_sec);
+    }
+    writeState(state);
+    return {
+      ok: true,
+      message: "Global guardrail settings updated (Demo).",
+      settings: { ...state.settings },
+    };
+  },
+};

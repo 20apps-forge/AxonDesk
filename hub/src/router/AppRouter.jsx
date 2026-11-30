@@ -6,28 +6,33 @@ import {
   useMemo,
   useState,
 } from "react";
+import { classifyRouteTier, normalizePathname, resolveSetupRedirect } from "../lib/routingLogic";
+import { Text } from "../components/ui";
 
 /**
- * Minimal dependency-free history router.
- * Refreshing on ANY route renders that exact route — no redirects.
+ * Prefix-aware history router (/, /users/*, /admin/*).
+ * Refreshing on ANY route renders that exact route — never redirects to /.
  */
 
 const RouterContext = createContext(null);
 const ParamsContext = createContext({});
 
 function parsePath() {
+  const pathname = normalizePathname(window.location.pathname);
   return {
-    pathname: window.location.pathname,
+    pathname,
+    tier: classifyRouteTier(pathname),
     search: window.location.search,
     hash: window.location.hash,
-    path: window.location.pathname + window.location.search + window.location.hash,
+    path: pathname + window.location.search + window.location.hash,
   };
 }
 
-/** Match "/devices/:id" style patterns. Returns params object or null. */
 export function matchPath(pattern, pathname) {
-  const pParts = pattern.split("/").filter(Boolean);
-  const uParts = pathname.split("/").filter(Boolean);
+  const cleanPattern = normalizePathname(pattern);
+  const cleanPath = normalizePathname(pathname);
+  const pParts = cleanPattern.split("/").filter(Boolean);
+  const uParts = cleanPath.split("/").filter(Boolean);
   if (pParts.length !== uParts.length) return null;
   const params = {};
   for (let i = 0; i < pParts.length; i++) {
@@ -74,13 +79,15 @@ export function useParams() {
   return useContext(ParamsContext);
 }
 
-export function Link({ to, children, className, ...rest }) {
+export function Link({ to, children, className, onClick, ...rest }) {
   const { navigate } = useLocation();
   return (
     <a
       href={to}
       className={className}
       onClick={(e) => {
+        onClick?.(e);
+        if (e.defaultPrevented) return;
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
         e.preventDefault();
         navigate(to);
@@ -92,7 +99,34 @@ export function Link({ to, children, className, ...rest }) {
   );
 }
 
-/** First match wins; "*" is the fallback. Params exposed via useParams(). */
+export function SetupGuard({ ready, initialized, isAdmin, children }) {
+  const { pathname, navigate } = useLocation();
+  const redirectTarget =
+    ready && initialized !== null
+      ? resolveSetupRedirect({ initialized, pathname, isAdmin })
+      : null;
+
+  useEffect(() => {
+    if (redirectTarget) {
+      navigate(redirectTarget, { replace: true });
+    }
+  }, [redirectTarget, navigate]);
+
+  if (!ready || initialized === null) {
+    return (
+      <div className="auth-shell">
+        <Text as="span" variant="caption">Checking system status...</Text>
+      </div>
+    );
+  }
+
+  if (redirectTarget) {
+    return null;
+  }
+
+  return children;
+}
+
 export function Routes({ routes }) {
   const { pathname } = useLocation();
   for (const route of routes) {

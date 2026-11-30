@@ -1,17 +1,18 @@
 import { useState } from "react";
-import { Button, Card, Form, Input, Text } from "../ui";
+import { Button, Card, Form, Input, Select, Text } from "../ui";
 import { toast } from "../../lib/toast";
 
-const ENDPOINTS = [
-  { id: "fs.list", label: "List directory", method: "fs.list" },
-  { id: "fs.read", label: "Read file", method: "fs.read" },
-  { id: "fs.write", label: "Write file", method: "fs.write" },
-  { id: "sys.info", label: "System info", method: "sys.info" },
+const TOOLS = [
+  { value: "get_system_info", label: "get_system_info" },
+  { value: "execute_command", label: "execute_command" },
+  { value: "list_directory", label: "list_directory" },
+  { value: "read_file", label: "read_file" },
+  { value: "write_file", label: "write_file" },
+  { value: "delete_path", label: "delete_path" },
 ];
 
-/** MCP endpoint tester skeleton — `onInvoke` injected by backend layer. */
 export function McpEndpoints({ onInvoke }) {
-  const [endpoint, setEndpoint] = useState(ENDPOINTS[0]);
+  const [tool, setTool] = useState(TOOLS[0].value);
   const [payload, setPayload] = useState("{}");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState(null);
@@ -26,10 +27,10 @@ export function McpEndpoints({ onInvoke }) {
         toast.error("Payload is not valid JSON.");
         return;
       }
-      const res = await onInvoke?.({ method: endpoint.method, params: parsed });
+      const res = await onInvoke?.({ tool, args: parsed });
       setResult(res ?? null);
       toast.report({
-        action: `mcp.${endpoint.method}`,
+        action: `mcp.${tool}`,
         status: res && res.ok === false ? "error" : "ok",
         message: res?.message ?? JSON.stringify(res ?? {}),
       });
@@ -41,27 +42,22 @@ export function McpEndpoints({ onInvoke }) {
   };
 
   return (
-    <Card title="MCP endpoints" padding="sm">
+    <Card title="MCP tools" padding="sm">
       <Form onSubmit={invoke}>
         <Form.Row>
-          <Input
-            label="Endpoint"
+          <Select
+            label="Tool"
             size="sm"
-            value={endpoint.method}
-            onChange={(e) =>
-              setEndpoint(ENDPOINTS.find((x) => x.method === e.target.value) || endpoint)
-            }
-            list="mcp-endpoints"
+            value={tool}
+            onChange={(e) => setTool(e.target.value)}
+            options={TOOLS}
           />
-          <datalist id="mcp-endpoints">
-            {ENDPOINTS.map((e) => (
-              <option key={e.id} value={e.method}>{e.label}</option>
-            ))}
-          </datalist>
-          <Button variant="primary" type="submit" loading={busy}>Invoke</Button>
+          <Button variant="primary" type="submit" loading={busy}>
+            Invoke
+          </Button>
         </Form.Row>
         <Input
-          label="Payload (JSON)"
+          label="Arguments (JSON)"
           size="sm"
           value={payload}
           onChange={(e) => setPayload(e.target.value)}

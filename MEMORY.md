@@ -20,7 +20,10 @@ Persistent context for all agents working on this repo. Read `AGENTS.md`, `proje
 | Doc Folders | `notes/` (dev-time plans/logs), `docs/` (user guides) created; `project/README.md` + `MANIFEST.md` added; AGENTS.md §3 mandates docs upkeep on every change | ✅ Complete |
 | GitHub Docs | Audited Vib Tools author master context; added LICENSE (MIT © Vib Tools), AUTHORS.md, CONTRIBUTING.md, CHANGELOG.md, SECURITY.md; rewrote README.md SEO-friendly with full A-Z feature list and author/contact block | ✅ Complete |
 | Doc Audit | Forensic markdown audit: removed keyword-stuffing/hype wording, fixed stale claims (AGENTS stack, SECURITY versions, Tailwind reference), added honest early-development status | ✅ Complete |
-| Phase 2+ | Worker runtime, agent runtime, UI data wiring | Pending |
+| Phase 2+ | Cloudflare Pages + Pages Functions (`hub/functions/`), Companion SQLite DO (`hub/do-worker/`), `hub/src/lib/api.js` & UI wiring, Dev/Prod Auth | ✅ Complete |
+| 3-Tier Scope Lock | Multi-user SQLite isolation (`users`, `sessions`, `system_settings`), `/`, `/users/*`, `/admin/*` routing & layouts, SPA `_redirects`, role-guarded API routes | ✅ Complete |
+| Baseline Freeze | Forensic audit complete; verified architecture, test status, and known gaps frozen in `project/BASELINE.md` | ✅ Complete |
+| Initial Setup Gate | Atomic `/setup` first-time admin flow (`setup-status`, `/setup`, `SetupGuard`, `AdminSetupPage.jsx`) locking `/` until first admin is created | ✅ Complete |
 
 ## Locked UI rules (summary — full contract in `project/UI_DESIGN_SYSTEM.md`)
 
@@ -35,6 +38,7 @@ Persistent context for all agents working on this repo. Read `AGENTS.md`, `proje
 
 ## Key contracts
 
+- `project/BASELINE.md` — **FROZEN** forensic baseline snapshot (exact file map, verified test/build health, known gaps, continuation rules).
 - `project/MISSION_AND_FEATURES.md` — **FROZEN** A-to-Z product/engineering spec; mandatory read before any phase. Defines scope, personas, feature matrix, examples, and anti-hallucination guardrails.
 - `project/ARCHITECTURE.md` — SQLite schema, `/ws/agent` WebSocket protocol, `/mcp/:deviceId` endpoints, 5-layer hardware guardrails.
 - `MEMORY.md` (this file) — persistent project state; update the Phase table as work lands.

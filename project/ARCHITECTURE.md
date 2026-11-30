@@ -16,8 +16,28 @@ ChatGPT / Claude ──MCP (Streamable HTTP)──> Cloudflare Worker ──WSS�
 ## 2. SQLite Schema (inside `AxonHubDO`)
 
 ```sql
+CREATE TABLE users (
+  id            TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  email         TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  role          TEXT NOT NULL DEFAULT 'user',      -- user | admin
+  status        TEXT NOT NULL DEFAULT 'active',    -- active | suspended
+  max_devices   INTEGER NOT NULL DEFAULT 5,
+  created_at    TEXT NOT NULL
+);
+
+CREATE TABLE sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL,
+  role       TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
 CREATE TABLE devices (
   id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL DEFAULT '',
   name         TEXT,
   token_hash   TEXT NOT NULL,
   status       TEXT NOT NULL DEFAULT 'offline',   -- online | degraded | offline | paused
@@ -33,6 +53,7 @@ CREATE TABLE devices (
 
 CREATE TABLE command_logs (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id       TEXT NOT NULL DEFAULT '',
   device_id     TEXT NOT NULL,
   tool_name     TEXT NOT NULL,
   summary       TEXT,
@@ -41,6 +62,12 @@ CREATE TABLE command_logs (
   error_message TEXT,
   created_at    TEXT NOT NULL
 );
+
+CREATE TABLE system_settings (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+-- Seeded defaults: setup_completed='false', registration_enabled='true', default_max_ram='85', default_max_cpu='90', default_timeout_sec='15'
 ```
 
 ## 3. WebSocket Protocol — `GET /ws/agent`
@@ -114,7 +141,14 @@ Every `tools/call` result is `{ ok, message, data? }` where `message` is the exa
 4. **Hard timeout + tree kill** — default 15s, max 30s; on expiry `taskkill /PID <pid> /T /F` kills the whole process tree; result `status = "timeout"`.
 5. **Output caps** — file reads capped at 100 KB / 500 lines; stdout+stderr capped at 32 KB (truncate marker appended).
 
-## 6. Dashboard Contract (unchanged UI freeze)
+## 6. Dashboard Contract (3-Tier Scope Lock & UI Freeze)
 
-- Routes: `/`, `/devices`, `/devices/:id`, `/files`, `/logs`, `/settings` — refresh-safe via history router.
+- First-Time Setup & Launch Gate:
+  - Endpoints: `GET /api/auth/setup-status` (`{ ok: true, initialized: boolean }`) and `POST /api/auth/setup` (single-run atomic SQLite lock via `setup_completed = 'true'` + `role = 'admin'` count; returns HTTP `403` `"Initial admin setup is already completed."` once initialized; issues `HttpOnly; Secure; SameSite=Strict; Path=/` admin session cookie on HTTP `201`).
+  - Route Guard (`SetupGuard`): while `initialized === false`, `/`, `/users/*`, and `/admin/*` lock/redirect to `/setup` (`AdminSetupPage.jsx`); once `initialized === true`, `/setup` permanently locks and redirects to `/admin/dashboard` (if admin) or `/` (public live).
+- Routes:
+  - Public (`/`): live service status, capabilities, `/users/login`, `/users/register`, `/admin/login`.
+  - User Workspace (`/users/*`): `/users/login`, `/users/register`, `/users/`, `/users/dashboard`, `/users/devices`, `/users/devices/:id`, `/users/files`, `/users/logs`, `/users/settings`.
+  - Admin Panel (`/admin/*`): `/admin/login`, `/admin/`, `/admin/dashboard`, `/admin/users`, `/admin/devices`, `/admin/logs`, `/admin/settings`.
+- Refresh-safe via history router + Cloudflare Pages `hub/public/_redirects` (`/* /index.html 200` excluding `/api/*`, `/mcp/*`, `/ws/*`).
 - All visuals via `src/components/ui` + `globals.css`; exact backend/agent `message` strings shown verbatim in toasts and log rows.

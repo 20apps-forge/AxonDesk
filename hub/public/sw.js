@@ -1,4 +1,4 @@
-const CACHE_NAME = "axondesk-v1";
+const CACHE_NAME = "axondesk-v2";
 const SHELL_ASSETS = ["/", "/index.html", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -25,9 +25,19 @@ self.addEventListener("fetch", (event) => {
   const { request } = event;
   if (request.method !== "GET") return;
 
-  // Network-first for API/data requests, cache-first for the app shell.
-  if (request.url.includes("/api/")) {
-    event.respondWith(fetch(request).catch(() => caches.match(request)));
+  const url = new URL(request.url);
+  if (
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/mcp/") ||
+    url.pathname.startsWith("/ws/")
+  ) {
+    return;
+  }
+
+  if (request.mode === "navigate") {
+    event.respondWith(
+      fetch(request).catch(() => caches.match("/index.html"))
+    );
     return;
   }
 
@@ -36,7 +46,7 @@ self.addEventListener("fetch", (event) => {
       (cached) =>
         cached ||
         fetch(request).then((response) => {
-          if (response.ok && new URL(request.url).origin === self.location.origin) {
+          if (response.ok && url.origin === self.location.origin) {
             const clone = response.clone();
             caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
           }

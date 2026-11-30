@@ -6,12 +6,12 @@ Index of all files in this folder. Update whenever a guide is added/removed.
 |---|---|---|
 | `README.md` | Active | Folder purpose, rules, planned structure |
 | `MANIFEST.md` | Active | This index |
+| `getting-started/deploy-hub.md` | Active | Cloudflare Pages + companion DO deploy, `ADMIN_KEY`, Settings & Device registration |
 
 ## Planned guides (written as features ship)
 
 | Guide | Status | Covers |
 |---|---|---|
-| `getting-started/deploy-hub.md` | Planned | Cloudflare deploy, ADMIN_KEY, custom domain |
 | `getting-started/setup-agent.md` | Planned | config.json, AxonDesk.exe, first connection |
 | `getting-started/connect-ai-client.md` | Planned | ChatGPT/Claude MCP URL setup |
 | `dashboard/devices.md` | Planned | Device list, detail page, pause/revoke |
@@ -25,3 +25,4 @@ Index of all files in this folder. Update whenever a guide is added/removed.
 | Date | Entry | File(s) |
 |---|---|---|
 | 2026-11-30 | Folder created; guide index planned | `README.md`, `MANIFEST.md` |
+| 2026-11-30 | Added Cloudflare Pages + DO deployment guide | `getting-started/deploy-hub.md`, `MANIFEST.md` |
