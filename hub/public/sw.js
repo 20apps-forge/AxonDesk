@@ -1,4 +1,4 @@
-const CACHE_NAME = "axondesk-v2";
+const CACHE_NAME = "axondesk-v3";
 const SHELL_ASSETS = ["/", "/index.html", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -29,7 +29,11 @@ self.addEventListener("fetch", (event) => {
   if (
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/mcp/") ||
-    url.pathname.startsWith("/ws/")
+    url.pathname.startsWith("/ws/") ||
+    url.pathname.startsWith("/@vite") ||
+    url.pathname.startsWith("/@react-refresh") ||
+    url.pathname.startsWith("/src/") ||
+    url.pathname.startsWith("/node_modules/")
   ) {
     return;
   }
@@ -41,17 +45,19 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  event.respondWith(
-    caches.match(request).then(
-      (cached) =>
-        cached ||
-        fetch(request).then((response) => {
-          if (response.ok && url.origin === self.location.origin) {
-            const clone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
-          }
-          return response;
-        })
-    )
-  );
+  if (url.origin === self.location.origin && url.pathname.startsWith("/assets/")) {
+    event.respondWith(
+      caches.match(request).then(
+        (cached) =>
+          cached ||
+          fetch(request).then((response) => {
+            if (response.ok) {
+              const clone = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+            }
+            return response;
+          })
+      )
+    );
+  }
 });

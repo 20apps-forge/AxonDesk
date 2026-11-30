@@ -20,3 +20,4 @@
 ## Verification Log (2026-11-30)
 - Typecheck, 16 unit/integration tests, and `npm run build` passed (`PROD_BUNDLE_CLEAN`, `STYLE_FREEZE_OK`).
 - Headless Chromium verified Light/Dark theme parity (`geometryMatches: true`), zero `Demo` badge on `/`, zero `/admin/*` links on `/`, `"Segoe UI"` single font across DOM, zero shadows, zero weights >= 700, zero console errors, and responsive `390x844` mobile layout.
+- Fixed stale dev preview caching: bumped `hub/public/sw.js` to `axondesk-v3` (bypassing dev module paths), disabled SW registration and auto-cleared existing SW/caches in `hub/src/main.jsx` when `import.meta.env.DEV` is true, added `Cache-Control: no-store` in `hub/vite.config.js`, cleared `hub/node_modules/.vite`, and restarted the dev server (`swCount: 0`).

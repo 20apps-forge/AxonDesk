@@ -13,7 +13,7 @@
 | TypeScript (`hub/functions` + `hub/do-worker`) | `npm --prefix hub run typecheck` | **PASS** (0 errors; `tsc -p tsconfig.json --noEmit && tsc -p do-worker/tsconfig.json --noEmit`) |
 | TypeScript Unit Tests | `npx --yes tsx --test hub/src/lib/routingLogic.test.ts hub/src/auth/authLogic.test.ts` | **PASS** (8 / 8 passing) |
 | Node Unit Tests | `node --test server/authLogic.test.mjs hub/src/lib/apiHelpers.test.mjs` | **PASS** (8 / 8 passing) |
-| Production Frontend Build | `npm --prefix hub run build` (`NODE_ENV=production vite build`) | **PASS** (`dist/index.html` 0.89 kB, CSS `21.70 kB`, JS `218.99 kB`) |
+| Production Frontend Build | `npm --prefix hub run build` (`NODE_ENV=production vite build`) | **PASS** (`dist/index.html` 0.89 kB, CSS `21.70 kB`, JS `219.02 kB`) |
 | Zero Demo Code in Prod Bundle | `grep` on `hub/dist/` for demo emails/passwords/`demoWorkspace` | **PASS** (`PROD_BUNDLE_CLEAN` — 0 matches; `demoWorkspace.js` fully tree-shaken) |
 | Zero Page-Local CSS / Inline Styles | `grep -rnE "style=\{\{|<style" hub/src/pages hub/src/components/sections` | **PASS** (0 matches) |
 | Live Browser Verification (Dev Server) | Headless Chromium (`playwright-cli`) on `http://localhost:3000` | **PASS** (`/setup` gate, Case A/B redirects, `/`, `/users/*`, `/admin/*`, reload persistence, Light/Dark, `390x844` mobile, 0 console errors) |
@@ -47,7 +47,7 @@
   - `toast.js`, `cn.js`
 - **PWA & SPA Routing Assets (`hub/public/`):**
   - `_redirects`: `/api/* 404`, `/mcp/* 404`, `/ws/* 404`, `/* /index.html 200`
-  - `sw.js`: Cache `axondesk-v2`; bypasses `/api/`, `/mcp/`, `/ws/`; falls back navigation requests offline to `/index.html`
+  - `sw.js`: Cache `axondesk-v3`; disabled in Vite dev (`main.jsx` clears stale dev SWs/caches); bypasses `/api/`, `/mcp/`, `/ws/`, `/src/`, `/@vite`; caches production `/assets/` and falls back navigation requests offline to `/index.html`
   - `manifest.webmanifest`, `favicon.svg`
 
 ### 2.2 Active Edge Backend (`hub/functions/` + `hub/do-worker/`)
