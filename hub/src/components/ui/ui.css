@@ -50,6 +50,7 @@
 
 /* ---------- Text ---------- */
 .txt { margin: 0; }
+.txt--hero { font-size: var(--font-size-hero); font-weight: var(--font-weight-medium); line-height: 1.2; letter-spacing: -0.015em; }
 .txt--h1 { font-size: var(--font-size-xl); font-weight: var(--font-weight-medium); }
 .txt--h2 { font-size: var(--font-size-lg); font-weight: var(--font-weight-medium); }
 .txt--h3 { font-size: var(--font-size-md); font-weight: var(--font-weight-medium); }

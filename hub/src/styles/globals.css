@@ -85,6 +85,7 @@
   --font-size-md: 13px;
   --font-size-lg: 15px;
   --font-size-xl: 18px;
+  --font-size-hero: clamp(26px, 3vw, 32px);
   --font-weight-regular: 400;
   --font-weight-medium: 500;
 }
@@ -125,6 +126,11 @@
   box-sizing: border-box;
   box-shadow: none !important;
   text-shadow: none !important;
+}
+
+html {
+  scroll-behavior: smooth;
+  font-family: var(--font-family);
 }
 
 html,

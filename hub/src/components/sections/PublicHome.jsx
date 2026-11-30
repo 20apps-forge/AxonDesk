@@ -1,187 +1,253 @@
 import { Link } from "../../router/AppRouter";
-import { Badge, Card, Icon, Section, Table, Text } from "../ui";
+import { Badge, Card, Icon, Table, Text } from "../ui";
 
-const SUPPORTED_CLIENTS = ["ChatGPT MCP", "Claude", "Cursor", "Windows x64"];
-
-const PIPELINE_STEPS = [
+const AI_CLIENTS = [
   {
-    id: "step-01",
-    title: "Step 01 — Register & Create Device",
-    rows: [
-      { key: "Route", val: "/users/register" },
-      { key: "Output", val: "device_id + device_token" },
-      { key: "Scope", val: "Isolated per-PC credentials" },
-    ],
+    name: "ChatGPT",
+    detail: "Custom MCP Plugins / Streamable HTTP",
+    icon: "link",
   },
   {
-    id: "step-02",
-    title: "Step 02 — Run AxonDesk.exe",
-    rows: [
-      { key: "Runtime", val: "Standalone Windows x64" },
-      { key: "Deps", val: "Zero Node.js or cloudflared" },
-      { key: "Link", val: "Outbound wss:// auto-reconnect" },
-    ],
+    name: "Claude",
+    detail: "Claude Desktop & Web MCP",
+    icon: "terminal",
   },
   {
-    id: "step-03",
-    title: "Step 03 — Connect AI Client",
-    rows: [
-      { key: "Transport", val: "Streamable HTTP MCP" },
-      { key: "Endpoint", val: "/mcp/<deviceId>?token=<token>" },
-      { key: "Clients", val: "ChatGPT, Claude, Cursor" },
-    ],
+    name: "Cursor",
+    detail: "MCP Server Integration",
+    icon: "dashboard",
+  },
+  {
+    name: "VS Code",
+    detail: "GitHub Copilot & Cline MCP",
+    icon: "devices",
   },
 ];
 
-const MCP_TOOLS = [
-  "get_system_info",
-  "execute_command",
-  "read_file",
-  "write_file",
-  "list_directory",
-  "delete_path",
+const CAPABILITIES = [
+  {
+    id: "exec",
+    icon: "terminal",
+    title: "Guarded Terminal Execution (execute_command)",
+    desc: "Runs CMD/PowerShell at BELOW_NORMAL priority with 15s hard timeouts and full process-tree cleanup.",
+  },
+  {
+    id: "breaker",
+    icon: "shield",
+    title: "RAM & CPU Circuit Breaker",
+    desc: "Pre-execution psutil check automatically blocks heavy commands if system RAM > 85% or CPU > 90%.",
+  },
+  {
+    id: "fs",
+    icon: "folder",
+    title: "Safe Filesystem Tools",
+    desc: "read_file, write_file, list_directory, and delete_path with strict 100 KB / 500-line memory caps.",
+  },
+  {
+    id: "native",
+    icon: "wifi",
+    title: "Zero-Tunnel Native .exe",
+    desc: "Standalone Nuitka-compiled Windows agent (~15–25 MB idle RAM) with persistent outbound wss:// and auto-reconnect.",
+  },
+  {
+    id: "multi",
+    icon: "devices",
+    title: "Multi-Device Edge Hub",
+    desc: "Connect Home PC, Office PC, and Windows Servers under one /users/ workspace with isolated per-device MCP tokens.",
+  },
+  {
+    id: "files",
+    icon: "upload",
+    title: "Drag-and-Drop File Transfer",
+    desc: "Upload files directly from mobile PWA or desktop browser to any connected PC via chunked WebSocket streaming.",
+  },
 ];
 
-const MATRIX_ROWS = [
+const GUARDRAIL_ROWS = [
   {
     id: "wss",
     mechanism: "Outbound WSS Tunnel",
     impl: "WebSocket Hibernation",
-    guarantee: "Zero open ports, auto-reconnect",
+    guarantee: "Zero open firewall ports with automatic reconnect",
   },
   {
     id: "breaker",
     mechanism: "RAM / CPU Circuit Breaker",
     impl: "psutil pre-execution check",
-    guarantee: "Blocks tasks if RAM > 85% or CPU > 90%",
+    guarantee: "Blocks execution when RAM > 85% or CPU > 90%",
   },
   {
     id: "isolation",
     mechanism: "Process Isolation",
     impl: "BELOW_NORMAL priority + 15s cap",
-    guarantee: "Prevents UI freeze & kills hung trees",
+    guarantee: "Prevents Windows UI freeze and terminates hung trees",
   },
   {
-    id: "pwa",
-    mechanism: "Multi-Device & PWA",
-    impl: "Isolated per-PC MCP endpoints",
-    guarantee: "Desktop sidebar + Mobile PWA control",
+    id: "memory",
+    mechanism: "Memory-Capped File Tools",
+    impl: "100 KB / 500-line & 32 KB stdout cap",
+    guarantee: "Stops token overflow and agent memory spikes",
   },
 ];
 
 export function PublicHome({ status, host = "hub.yourdomain.com" }) {
   const serviceOnline = status?.service !== "offline";
-  const activeAgents = status?.active_agents ?? 0;
-  const totalDevices = status?.total_devices ?? 0;
 
-  const mcpPreview = `POST https://${host}/mcp/<device_id>?token=<device_token>`;
-  const configPreview = JSON.stringify(
+  const quickstartSteps = [
     {
-      hub_ws_url: `wss://${host}/ws/agent`,
-      device_id: "<device_id>",
-      device_token: "<device_token>",
+      num: "01",
+      title: "Register & Add Device",
+      desc: "Create a free user account at /users/register and generate a device_id + device_token.",
     },
-    null,
-    2
-  );
+    {
+      num: "02",
+      title: "Launch AxonDesk.exe",
+      desc: "Place config.json next to the lightweight Windows agent and run it—no cloudflared or Node.js required.",
+    },
+    {
+      num: "03",
+      title: "Connect AI Client",
+      desc: `Copy https://${host}/mcp/<deviceId>?token=<token> into ChatGPT or Claude and start working.`,
+    },
+  ];
 
   return (
-    <div className="page">
-      <div className="page__header">
-        <div className="stack-sm">
-          <div className="pill-row">
-            <Text as="h1" variant="h1">AxonDesk</Text>
-            <Badge tone={serviceOnline ? "success" : "error"}>
-              {serviceOnline ? "Hub Online" : "Hub Offline"}
-            </Badge>
-            <Badge tone="info">WSS Ready</Badge>
-          </div>
-          <div className="pill-row">
-            {SUPPORTED_CLIENTS.map((client) => (
-              <Badge key={client} tone="neutral">{client}</Badge>
-            ))}
-          </div>
-        </div>
-        <div className="table-actions">
-          <Link to="/users/register" className="btn btn--primary btn--sm">
-            Get Started
-          </Link>
-          <Link to="/users/login" className="btn btn--secondary btn--sm">
-            Sign In
-          </Link>
-        </div>
-      </div>
+    <div className="landing-page">
+      {/* Hero + Live AI-to-PC Execution Showcase */}
+      <section className="landing-hero">
+        <div className="landing-hero__copy">
+          <Badge tone="info">Open-Source Edge MCP Bridge • Windows x64</Badge>
 
-      <div className="grid grid--stats">
-        <div className="stat">
-          <Text as="span" variant="caption">Hub Status</Text>
-          <div>
-            <Badge tone={serviceOnline ? "success" : "error"}>
-              {serviceOnline ? "Online" : "Offline"}
-            </Badge>
+          <Text as="h1" variant="hero">
+            Control Your Windows PCs from ChatGPT &amp; Claude—Without Freezing Your System.
+          </Text>
+
+          <Text as="p" variant="body" color="secondary" className="landing-hero__summary">
+            Replace heavy local Node.js wrappers and unstable tunnels with a lightweight native
+            Windows agent (~15–25 MB RAM) and a serverless Cloudflare Edge hub.
+          </Text>
+
+          <div className="landing-hero__actions">
+            <Link to="/users/register" className="btn btn--primary btn--md">
+              Create Free Account
+            </Link>
+            <Link to="/users/login" className="btn btn--secondary btn--md">
+              Sign In
+            </Link>
           </div>
         </div>
-        <div className="stat">
-          <Text as="span" variant="caption">Connected PCs</Text>
-          <span className="stat__value">{totalDevices}</span>
-        </div>
-        <div className="stat">
-          <Text as="span" variant="caption">Active Agents</Text>
-          <span className="stat__value">{activeAgents}</span>
-        </div>
-        <div className="stat">
-          <Text as="span" variant="caption">Idle Agent RAM</Text>
-          <span className="stat__value">~15–25 MB</span>
-        </div>
-      </div>
 
-      <Section title="Connection Pipeline">
-        <div className="grid grid--3">
-          {PIPELINE_STEPS.map((step) => (
-            <Card key={step.id} title={step.title} padding="sm">
+        <div className="landing-terminal" aria-label="Live MCP execution showcase">
+          <div className="landing-terminal__header">
+            <div className="pill-row">
+              <Icon name="terminal" size={14} />
+              <Text as="span" variant="label">AI Prompt → Edge Hub → Home-PC</Text>
+            </div>
+            <Badge tone={serviceOnline ? "success" : "warning"}>
+              {serviceOnline ? "WSS Active" : "Edge Ready"}
+            </Badge>
+          </div>
+
+          <div className="landing-terminal__body">
+            <div className="landing-terminal__block">
+              <Text as="span" variant="caption">AI Prompt (ChatGPT / Claude)</Text>
+              <div className="landing-terminal__prompt">
+                &ldquo;Check D:\Projects on Home-PC, inspect recent logs, and run build safely.&rdquo;
+              </div>
+            </div>
+
+            <div className="landing-terminal__block">
+              <Text as="span" variant="caption">Edge Hub → Agent Execution Output</Text>
+              <div className="landing-terminal__output">
+                <Text as="span" variant="mono" className="landing-terminal__line">
+                  [AxonDesk WSS → Home-PC]
+                </Text>
+                <Text as="span" variant="mono" className="landing-terminal__line landing-terminal__line--ok">
+                  ✓ Circuit Breaker: RAM 41% / CPU 12% (Within safe limits)
+                </Text>
+                <Text as="span" variant="mono" className="landing-terminal__line landing-terminal__line--ok">
+                  ✓ Priority: BELOW_NORMAL | Timeout: 15s | Output Cap: 32 KB
+                </Text>
+                <Text as="span" variant="mono" className="landing-terminal__line landing-terminal__line--ok">
+                  ✓ Tool: execute_command → Build passed in 2.3s
+                </Text>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Supported AI Clients Strip */}
+      <section id="clients" className="landing-section">
+        <div className="landing-section__head">
+          <Text as="h2" variant="h2">Supported MCP Clients</Text>
+          <Badge tone="neutral">Streamable HTTP MCP</Badge>
+        </div>
+        <div className="landing-clients">
+          {AI_CLIENTS.map((client) => (
+            <div key={client.name} className="landing-client-card">
+              <div className="pill-row">
+                <Icon name={client.icon} size={14} />
+                <Text as="span" variant="h3">{client.name}</Text>
+              </div>
+              <Text as="span" variant="caption">{client.detail}</Text>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Core Capabilities Grid (3x2 Desktop / 1-Col Mobile) */}
+      <section id="features" className="landing-section">
+        <div className="landing-section__head">
+          <Text as="h2" variant="h2">Core Capabilities</Text>
+          <Badge tone="primary">6 Built-In MCP Tools</Badge>
+        </div>
+        <div className="landing-features">
+          {CAPABILITIES.map((item) => (
+            <Card key={item.id} padding="sm">
               <div className="stack-sm">
-                {step.rows.map((item) => (
-                  <div key={item.key} className="pill-row">
-                    <Text as="span" variant="label">{item.key}:</Text>
-                    <Text as="span" variant="mono" color="secondary">{item.val}</Text>
-                  </div>
-                ))}
+                <div className="landing-feature__head">
+                  <Icon name={item.icon} size={15} />
+                  <Text as="h3" variant="h3">{item.title}</Text>
+                </div>
+                <Text as="p" variant="caption" color="secondary">
+                  {item.desc}
+                </Text>
               </div>
             </Card>
           ))}
         </div>
-      </Section>
+      </section>
 
-      <div className="grid grid--2">
-        <Card title="MCP Endpoint Format" padding="sm">
-          <div className="stack-sm">
-            <pre className="mono-pre">{mcpPreview}</pre>
-            <div className="pill-row">
-              {MCP_TOOLS.map((tool) => (
-                <Badge key={tool} tone="neutral">
-                  <Text as="code" variant="mono">{tool}</Text>
-                </Badge>
-              ))}
-            </div>
-          </div>
-        </Card>
+      {/* 3-Step Quickstart Pipeline */}
+      <section id="how-it-works" className="landing-section">
+        <div className="landing-section__head">
+          <Text as="h2" variant="h2">How It Works</Text>
+          <Badge tone="neutral">3-Step Quickstart</Badge>
+        </div>
+        <div className="landing-steps">
+          {quickstartSteps.map((step) => (
+            <Card key={step.num} padding="sm">
+              <div className="stack-sm">
+                <div className="pill-row">
+                  <span className="landing-step__num">{step.num}</span>
+                  <Text as="h3" variant="h3">{step.title}</Text>
+                </div>
+                <Text as="p" variant="caption" color="secondary">
+                  {step.desc}
+                </Text>
+              </div>
+            </Card>
+          ))}
+        </div>
+      </section>
 
-        <Card title="Desktop Agent Release" padding="sm">
-          <div className="stack-sm">
-            <div className="pill-row">
-              <Badge tone="primary">
-                <Icon name="devices" size={12} /> AxonDesk-win64.exe
-              </Badge>
-              <Badge tone="neutral">~15–25 MB RAM</Badge>
-              <Badge tone="neutral">0% Idle CPU</Badge>
-              <Badge tone="neutral">Windows 10/11/Server</Badge>
-            </div>
-            <pre className="mono-pre">{configPreview}</pre>
-          </div>
-        </Card>
-      </div>
-
-      <Section title="Hardware Guardrails & Architecture">
+      {/* Hardware Guardrails & Architecture */}
+      <section id="guardrails" className="landing-section">
+        <div className="landing-section__head">
+          <Text as="h2" variant="h2">Hardware Guardrails</Text>
+          <Badge tone="success">Zero-Freeze Protection</Badge>
+        </div>
         <Table
           columns={[
             {
@@ -200,10 +266,10 @@ export function PublicHome({ status, host = "hub.yourdomain.com" }) {
               render: (r) => <Text as="span" variant="caption">{r.guarantee}</Text>,
             },
           ]}
-          rows={MATRIX_ROWS}
+          rows={GUARDRAIL_ROWS}
           emptyMessage="No specifications"
         />
-      </Section>
+      </section>
     </div>
   );
 }

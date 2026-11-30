@@ -30,5 +30,14 @@ export function HomePage() {
     };
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.location.hash) return;
+    const id = window.location.hash.slice(1);
+    const target = id ? document.getElementById(id) : null;
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, []);
+
   return <PublicHome status={status} host={host} />;
 }

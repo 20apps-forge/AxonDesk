@@ -5,8 +5,8 @@ These rules are **mandatory and permanent**. Every generated file must comply. D
 ## 1. UI / UX & DESIGN FREEZE (100% MANDATORY)
 
 ### A. Visual Aesthetics & Compact Density
-- **Compact & high-density** dashboard modeled after modern developer tools. Small sizes, tight spacing, zero decorative whitespace.
-- **Zero-noise text:** strictly NO `subTitle`, `subDescription`, `extraIntro`, helper taglines, or decorative filler paragraphs anywhere in the UI. Labels must be self-explanatory by design.
+- **Compact & high-density** workspace/admin dashboards modeled after modern developer tools. Small sizes, tight spacing, zero decorative whitespace. The public entry (`/`) may render a clean, full product landing page (hero split, prompt-to-terminal showcase, clients strip, feature grid, quickstart steps, guardrails) using the same global UI primitives and tokens.
+- **Zero-noise text:** strictly NO `subTitle`, `subDescription`, `extraIntro`, helper taglines, or decorative filler paragraphs inside `/users/*` or `/admin/*` dashboards. On `/`, concise 1–2 line product copy is permitted for clarity.
 - **No shadows or glows:** strictly NO `box-shadow`, drop shadows, neon glows, or heavy visual highlights. Separation is done with crisp 1px borders (`--border-color`) only.
 - **Minimal border radius:** no large rounded corners. Only compact radius tokens (`--radius-sm: 2px`, `--radius-md: 4px`) may be used.
 - **Restrained palette:** 1 neutral surface/border scale + 1 soft primary accent color, plus semantic status colors (success, warning, error) for exact reporting.
@@ -32,7 +32,7 @@ These rules are **mandatory and permanent**. Every generated file must comply. D
 
 ### F. Scope-Locked 3-Tier URL Routing & Reload Persistence
 - URL router at `src/router/AppRouter.jsx` + `hub/public/_redirects` enforces 3 strictly isolated route tiers:
-  - **`/` (Public Entry):** Compact public status, capabilities, and Login (`/users/login`) / Register (`/users/register`) entry.
+  - **`/` (Public Entry):** Clean developer-tool product landing page with live prompt-to-terminal showcase, supported MCP clients, capabilities, 3-step quickstart, guardrails, and Login (`/users/login`) / Register (`/users/register`) entry (no `/admin/*` links on `/`).
   - **`/users/*` (User Workspace):** `/users/login`, `/users/register`, `/users/`, `/users/dashboard`, `/users/devices`, `/users/devices/:id`, `/users/files`, `/users/logs`, `/users/settings`.
   - **`/admin/*` (Admin Control Panel):** `/admin/login`, `/admin/`, `/admin/dashboard`, `/admin/users`, `/admin/devices`, `/admin/logs`, `/admin/settings`.
 - Reloading or refreshing on ANY inner page MUST keep the user/admin on that exact route — never redirect to `/`.

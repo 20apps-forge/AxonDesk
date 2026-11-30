@@ -1,9 +1,16 @@
 import { useState } from "react";
-import { Link, useNavigate } from "../../router/AppRouter";
+import { Link, useLocation, useNavigate } from "../../router/AppRouter";
 import { useAuth } from "../../lib/auth";
 import { Badge, Icon, Text } from "../ui";
 import { cn } from "../../lib/cn";
 import { toast } from "../../lib/toast";
+
+const PUBLIC_SECTION_LINKS = [
+  { label: "Features", id: "features" },
+  { label: "How It Works", id: "how-it-works" },
+  { label: "Guardrails", id: "guardrails" },
+  { label: "MCP Clients", id: "clients" },
+];
 
 export function Navbar({
   tier = "public",
@@ -12,6 +19,7 @@ export function Navbar({
   menuOpen = false,
 }) {
   const { user, logout, mode } = useAuth();
+  const { pathname } = useLocation();
   const navigate = useNavigate();
   const [theme, setTheme] = useState(() =>
     typeof document !== "undefined"
@@ -31,6 +39,19 @@ export function Navbar({
     if (res?.message) toast.info(res.message);
     if (tier === "admin") navigate("/admin/login");
     else if (tier === "users") navigate("/users/login");
+  };
+
+  const handleSectionJump = (e, id) => {
+    e.preventDefault();
+    if (pathname !== "/") {
+      navigate(`/#${id}`);
+      return;
+    }
+    const target = document.getElementById(id);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      window.history.replaceState(null, "", `#${id}`);
+    }
   };
 
   const brandTarget =
@@ -59,10 +80,27 @@ export function Navbar({
 
       <span className="navbar__status">
         <span className={cn("navbar__status-dot", !online && "navbar__status-dot--offline")} />
-        {online ? "Hub online" : "Hub offline"}
+        {online ? "Hub Online" : "Hub Offline"}
       </span>
 
-      {import.meta.env.DEV && mode === "demo" && <Badge tone="warning">Demo</Badge>}
+      {tier !== "public" && import.meta.env.DEV && mode === "demo" && (
+        <Badge tone="warning">Demo</Badge>
+      )}
+
+      {tier === "public" && (
+        <nav className="navbar__nav" aria-label="Product sections">
+          {PUBLIC_SECTION_LINKS.map((item) => (
+            <a
+              key={item.id}
+              href={`#${item.id}`}
+              className="navbar__nav-link"
+              onClick={(e) => handleSectionJump(e, item.id)}
+            >
+              {item.label}
+            </a>
+          ))}
+        </nav>
+      )}
 
       <span className="navbar__spacer" />
 
@@ -74,9 +112,26 @@ export function Navbar({
       )}
 
       <div className="navbar__actions">
-        <button type="button" className="icon-btn" onClick={toggleTheme} aria-label="Toggle theme">
+        <button
+          type="button"
+          className="icon-btn"
+          onClick={toggleTheme}
+          aria-label="Toggle theme"
+          title={theme === "dark" ? "Switch to Light theme" : "Switch to Dark theme"}
+        >
           <Icon name={theme === "dark" ? "sun" : "moon"} size={16} />
         </button>
+
+        {tier === "public" && (
+          <>
+            <Link to="/users/login" className="btn btn--secondary btn--sm">
+              Login
+            </Link>
+            <Link to="/users/register" className="btn btn--primary btn--sm">
+              Get Started
+            </Link>
+          </>
+        )}
 
         {tier === "users" && (
           <>

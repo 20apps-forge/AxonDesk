@@ -4,8 +4,9 @@ This document is the frozen contract for all UI work. `src/styles/globals.css` i
 
 ## 1. Design Principles
 
-- Compact, high-density, developer-tool aesthetic.
-- Zero decorative text. Labels are self-explanatory.
+- Compact, high-density, developer-tool aesthetic for `/users/*` and `/admin/*` dashboards.
+- Public homepage (`/`) renders a clean, structured product landing page (hero split, prompt-to-terminal showcase, AI clients strip, 3x2 capabilities grid, 3-step quickstart pipeline, guardrails matrix, compact footer) using the exact same global tokens and primitives.
+- Zero decorative clutter. Concise product summary copy is allowed on `/` only; dashboards use self-explanatory labels.
 - Zero shadows, glows, or heavy highlights. 1px borders only.
 - One font: `"Segoe UI", system-ui, -apple-system, sans-serif`.
 - Weights: `400` body/data, `500` headers/labels. `700+` forbidden.
@@ -44,10 +45,11 @@ Defined per theme via `[data-theme="light"]` / `[data-theme="dark"]` on `<html>`
 | `--font-size-md` | 13px |
 | `--font-size-lg` | 15px |
 | `--font-size-xl` | 18px |
+| `--font-size-hero` | clamp(26px, 3vw, 32px) |
 | `--font-weight-regular` | 400 |
 | `--font-weight-medium` | 500 |
 
-`<Text>` component variants map to these tokens. Never set `font-family` outside `globals.css`.
+`<Text>` component variants (`hero`/`h1`/`h2`/`h3`/`body`/`label`/`caption`/`mono`) map to these tokens. Never set `font-family` outside `globals.css`.
 
 ## 4. Spacing & Sizing Tokens
 

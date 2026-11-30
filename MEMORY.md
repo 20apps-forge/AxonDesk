@@ -24,13 +24,14 @@ Persistent context for all agents working on this repo. Read `AGENTS.md`, `proje
 | 3-Tier Scope Lock | Multi-user SQLite isolation (`users`, `sessions`, `system_settings`), `/`, `/users/*`, `/admin/*` routing & layouts, SPA `_redirects`, role-guarded API routes | ✅ Complete |
 | Baseline Freeze | Forensic audit complete; verified architecture, test status, and known gaps frozen in `project/BASELINE.md` | ✅ Complete |
 | Initial Setup Gate | Atomic `/setup` first-time admin flow (`setup-status`, `/setup`, `SetupGuard`, `AdminSetupPage.jsx`) locking `/` until first admin is created | ✅ Complete |
+| Public Product Landing | Desktop Commander-style landing page at `/` (Navbar jump links, 2-col Hero + live AI-to-PC terminal showcase, Supported MCP Clients, 3x2 Capabilities, 3-step Quickstart, Guardrails, clean Footer; zero `Demo` badge or `/admin/*` links on `/`) | ✅ Complete |
 
 ## Locked UI rules (summary — full contract in `project/UI_DESIGN_SYSTEM.md`)
 
 - Font: `"Segoe UI", system-ui, -apple-system, sans-serif` ONLY; weights 400/500 only (no 700+).
 - No `box-shadow`, no glows, no heavy highlights — 1px `--border-color` separation only.
 - Border radius ≤ 4px (`--radius-sm: 2px`, `--radius-md: 4px`).
-- Compact, high-density, developer-tool aesthetic; zero decorative/helper text.
+- Compact, high-density developer-tool aesthetic inside `/users/*` and `/admin/*`; clean product landing layout at `/` (`PublicHome.jsx`).
 - Light & Dark themes via `[data-theme]` — color tokens only; geometry/typography identical.
 - 100% component-driven: pages/sections use only `components/ui` + `components/layout`; NO inline `style={{}}`, `<style>` tags, or custom CSS.
 - Unique reload-safe URL per view via `src/router/AppRouter.jsx` (history API, no redirects on refresh).
