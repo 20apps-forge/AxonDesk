@@ -31,11 +31,9 @@ function extractToken(c) {
   return cookies[SESSION_COOKIE] || null;
 }
 
-function isTrustedRequestContext(c) {
+function isHttpsRequest(c) {
   const proto = (c.req.header("x-forwarded-proto") || "").toLowerCase();
-  const host = (c.req.header("x-forwarded-host") || c.req.header("host") || "").toLowerCase();
-  const hostname = host.split(":")[0];
-  return proto === "https" || c.req.url.startsWith("https://") || hostname === "localhost" || hostname === "127.0.0.1";
+  return proto === "https" || c.req.url.startsWith("https://");
 }
 
 function setSessionCookie(c, token) {
@@ -45,7 +43,7 @@ function setSessionCookie(c, token) {
     "HttpOnly",
     "Max-Age=604800",
   ];
-  if (isTrustedRequestContext(c)) {
+  if (isHttpsRequest(c)) {
     parts.push("SameSite=None", "Secure", "Partitioned");
   } else {
     parts.push("SameSite=Lax");
@@ -60,7 +58,7 @@ function clearSessionCookie(c) {
     "HttpOnly",
     "Max-Age=0",
   ];
-  if (isTrustedRequestContext(c)) {
+  if (isHttpsRequest(c)) {
     parts.push("SameSite=None", "Secure", "Partitioned");
   } else {
     parts.push("SameSite=Lax");
@@ -102,6 +100,40 @@ export function createAuthRoutes(authDb) {
     await next();
   });
 
+  router.get("/setup-status", (c) => {
+    const status = authDb.getSetupStatus();
+    return c.json({ ok: true, initialized: status.initialized });
+  });
+
+  router.post("/setup", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.completeInitialSetup({
+      email: body.email,
+      password: body.password,
+    });
+    if (!result.ok) {
+      return c.json({ ok: false, message: result.message }, result.status);
+    }
+    setSessionCookie(c, result.token);
+    return c.json(
+      {
+        ok: true,
+        message: result.message,
+        user: result.user,
+        sessionToken: result.sessionToken,
+        token: result.token,
+      },
+      result.status
+    );
+  });
+
+  router.get("/public-status", (c) => {
+    return c.json(authDb.getPublicStatus());
+  });
+
   router.get("/status", (c) => {
     const token = extractToken(c);
     const user = token ? authDb.verifySession(token) : null;
@@ -135,6 +167,26 @@ export function createAuthRoutes(authDb) {
       return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
     }
     const result = authDb.login({ email: body.email, password: body.password });
+    if (!result.ok) {
+      return c.json({ ok: false, message: result.message }, result.status);
+    }
+    setSessionCookie(c, result.token);
+    return c.json(
+      { ok: true, message: result.message, user: result.user, token: result.token },
+      200
+    );
+  });
+
+  router.post("/admin/login", async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.loginAdmin({
+      adminKey: body.adminKey,
+      email: body.email,
+      password: body.password,
+    });
     if (!result.ok) {
       return c.json({ ok: false, message: result.message }, result.status);
     }
@@ -198,6 +250,29 @@ export function createAuthRoutes(authDb) {
       newPassword: body.newPassword,
     });
     return c.json({ ok: result.ok, message: result.message }, result.status);
+  });
+
+  router.post("/profile", async (c) => {
+    const token = extractToken(c);
+    const user = authDb.verifySession(token);
+    if (!user) {
+      return c.json({ ok: false, message: "Authentication required." }, 401);
+    }
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
+    }
+    const result = authDb.updateProfile(user.id, {
+      name: body.name,
+      currentPassword: body.currentPassword,
+      newPassword: body.newPassword,
+    });
+    return c.json(
+      result.ok
+        ? { ok: true, message: result.message, user: result.user }
+        : { ok: false, message: result.message },
+      result.status
+    );
   });
 
   router.get("/users", (c) => {

@@ -62,7 +62,7 @@ export function Navbar({
         {online ? "Hub online" : "Hub offline"}
       </span>
 
-      {mode === "demo" && <Badge tone="warning">Demo</Badge>}
+      {import.meta.env.DEV && mode === "demo" && <Badge tone="warning">Demo</Badge>}
 
       <span className="navbar__spacer" />
 

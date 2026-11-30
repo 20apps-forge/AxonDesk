@@ -62,11 +62,10 @@ export function AdminLoginPage() {
 
   const fillAndSignInDemo = async () => {
     if (!import.meta.env.DEV) return;
-    setTab("account");
-    const creds = { email: "admin@axondesk.local", password: "AdminDemo#2026" };
-    setEmail(creds.email);
-    setPassword(creds.password);
-    await submitCredentials(creds);
+    setTab("key");
+    const demoKey = "axondesk-demo-admin";
+    setAdminKey(demoKey);
+    await submitCredentials({ adminKey: demoKey });
   };
 
   return (
@@ -177,7 +176,7 @@ export function AdminLoginPage() {
 
           {import.meta.env.DEV && (
             <div className="auth-demo-bar">
-              <Text as="span" variant="caption">admin@axondesk.local</Text>
+              <Text as="span" variant="caption">Demo key</Text>
               <Button
                 variant="secondary"
                 size="sm"

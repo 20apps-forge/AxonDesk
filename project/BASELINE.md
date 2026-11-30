@@ -12,8 +12,8 @@
 |---|---|---|
 | TypeScript (`hub/functions` + `hub/do-worker`) | `npm --prefix hub run typecheck` | **PASS** (0 errors; `tsc -p tsconfig.json --noEmit && tsc -p do-worker/tsconfig.json --noEmit`) |
 | TypeScript Unit Tests | `npx --yes tsx --test hub/src/lib/routingLogic.test.ts hub/src/auth/authLogic.test.ts` | **PASS** (8 / 8 passing) |
-| Node Unit Tests | `node --test server/authLogic.test.mjs hub/src/lib/apiHelpers.test.mjs` | **PASS** (7 / 7 passing) |
-| Production Frontend Build | `npm --prefix hub run build` (`NODE_ENV=production vite build`) | **PASS** (`dist/index.html` 0.89 kB, CSS `17.29 kB`, JS `212.62 kB`) |
+| Node Unit Tests | `node --test server/authLogic.test.mjs hub/src/lib/apiHelpers.test.mjs` | **PASS** (8 / 8 passing) |
+| Production Frontend Build | `npm --prefix hub run build` (`NODE_ENV=production vite build`) | **PASS** (`dist/index.html` 0.89 kB, CSS `17.29 kB`, JS `212.71 kB`) |
 | Zero Demo Code in Prod Bundle | `grep` on `hub/dist/` for demo emails/passwords/`demoWorkspace` | **PASS** (`PROD_BUNDLE_CLEAN` — 0 matches; `demoWorkspace.js` fully tree-shaken) |
 | Zero Page-Local CSS / Inline Styles | `grep -rnE "style=\{\{|<style" hub/src/pages hub/src/components/sections` | **PASS** (0 matches) |
 | Live Browser Verification (Dev Server) | Headless Chromium (`playwright-cli`) on `http://localhost:3000` | **PASS** (`/setup` gate, Case A/B redirects, `/`, `/users/*`, `/admin/*`, reload persistence, Light/Dark, `390x844` mobile, 0 console errors) |
@@ -104,9 +104,9 @@ Do **NOT** assume these work until explicitly implemented and verified:
 1. **CRITICAL — `agent/agent.py` Protocol & Config Mismatch vs `AxonHubDO`:**
    - `agent/agent.py` line 178 reads `cfg["hub_url"]`, whereas `DEFAULT_CONFIG` defines `"hub_ws_url"` → raises `KeyError` on startup unless updated.
    - `agent/agent.py` expects `"command"` / `"file.push"` frames and emits `"result"` + `"mem_percent"`, whereas `AxonHubDO` (`hub/do-worker/src/index.ts`) & `project/ARCHITECTURE.md` expect an initial `"auth"` frame, `"heartbeat"` (`device_id`, `ram_percent`, `agent_state`), `"tool_request"` (`get_system_info`, `execute_command`, `read_file`, `write_file`, `list_directory`, `delete_path`) → `"tool_response"`, and `"file_chunk"` → `"file_chunk_ack"`.
-2. **Node Standalone Server (`server/`) Scope Gap:**
-   - `server/index.mjs` (`npm run start`) serves `hub/dist/`, `GET /api/health`, and the earlier `server/authRoutes.mjs` (`/api/auth/status`, `/bootstrap`, `/login`, `/register`, `/logout`, `/me`, `/password`, `/users`).
-   - It does **not** currently implement `/api/auth/public-status`, `/api/auth/admin/login`, `/api/auth/profile`, `/api/users/*`, `/api/admin/*`, `/mcp/:deviceId`, or `/ws/agent`. Full production API/DO behavior targets Cloudflare Pages Functions + `AxonHubDO`.
+2. **Node Standalone Server (`server/`) Scope Boundary:**
+   - `server/index.mjs` (`npm run start`) serves `hub/dist/`, `GET /api/health`, and full `/api/auth/*` parity via `server/authRoutes.mjs` + `node:sqlite` (`GET /setup-status`, `POST /setup`, `GET /public-status`, `GET /status`, `GET /me`, `POST /register`, `POST /login`, `POST /admin/login`, `POST /logout`, `POST /profile`, `/bootstrap`, `/password`, `/users`).
+   - Non-auth workspace/fleet/agent endpoints (`/api/users/*`, `/api/admin/*`, `/mcp/:deviceId`, `/ws/agent`) run on Cloudflare Pages Functions + `AxonHubDO` (`hub/functions/` + `hub/do-worker/`).
 3. **Missing PWA PNG Icons:**
    - `hub/public/manifest.webmanifest` declares `/icons/icon-192.png` and `/icons/icon-512.png`, but `hub/public/icons/` currently contains only `.gitkeep`.
 4. **Legacy Files Still Present on Disk:**

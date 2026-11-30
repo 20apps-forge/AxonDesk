@@ -68,12 +68,15 @@ export function verifyPassword(password, storedHash) {
 
 function toPublicUser(row) {
   if (!row) return null;
+  const active = Boolean(row.active);
   return {
     id: row.id,
     name: row.name,
     email: row.email,
     role: row.role,
-    active: Boolean(row.active),
+    status: active ? "active" : "suspended",
+    active,
+    max_devices: 5,
     createdAt: row.created_at,
     lastLoginAt: row.last_login_at ?? null,
   };
@@ -113,6 +116,14 @@ export function createAuthDb({
 
     CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
     CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+
+    CREATE TABLE IF NOT EXISTS system_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
+    INSERT OR IGNORE INTO system_settings (key, value) VALUES ('setup_completed', 'false');
+    INSERT OR IGNORE INTO system_settings (key, value) VALUES ('registration_enabled', 'true');
   `);
 
   function configuredAdminKey() {
@@ -149,6 +160,41 @@ export function createAuthDb({
     return { token, expiresAt };
   }
 
+  function getSetting(key, fallback = "") {
+    const row = db.prepare("SELECT value FROM system_settings WHERE key = ?").get(key);
+    return row ? String(row.value) : fallback;
+  }
+
+  function setSetting(key, value) {
+    db.prepare(
+      `INSERT INTO system_settings (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+    ).run(key, String(value));
+  }
+
+  function getSetupStatus() {
+    const setupCompleted = getSetting("setup_completed", "false");
+    const adminCount = countAllAdmins();
+    const initialized = setupCompleted === "true" || adminCount > 0;
+    return {
+      ok: true,
+      initialized,
+      setupCompleted,
+      adminCount,
+    };
+  }
+
+  function getPublicStatus() {
+    const regEnabled = getSetting("registration_enabled", "true") !== "false";
+    return {
+      ok: true,
+      service: "online",
+      active_agents: 0,
+      total_devices: 0,
+      registration_enabled: regEnabled,
+    };
+  }
+
   function getStatus() {
     const adminKeyConfigured = configuredAdminKey().length > 0;
     const adminCount = countAllAdmins();
@@ -157,6 +203,60 @@ export function createAuthDb({
       needsBootstrap: adminCount === 0 && !adminKeyConfigured,
       adminKeyConfigured,
     };
+  }
+
+  function completeInitialSetup({ email, password }) {
+    const emailErr = validateEmail(email);
+    if (emailErr) return { ok: false, status: 400, message: emailErr };
+    const pwErr = validatePassword(password, 8);
+    if (pwErr) return { ok: false, status: 400, message: pwErr };
+
+    const cleanEmail = normalizeEmail(email);
+    const localPart = cleanEmail.split("@")[0]?.trim() || "Administrator";
+    const cleanName = localPart.length >= 2 ? localPart.slice(0, 80) : "Administrator";
+    const now = new Date().toISOString();
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const setupCompleted = getSetting("setup_completed", "false");
+      const existingAdmins = countAllAdmins();
+      if (setupCompleted === "true" || existingAdmins > 0) {
+        db.exec("ROLLBACK");
+        return { ok: false, status: 403, message: "Initial admin setup is already completed." };
+      }
+
+      const existingEmail = db.prepare("SELECT id FROM users WHERE email = ?").get(cleanEmail);
+      if (existingEmail) {
+        db.exec("ROLLBACK");
+        return { ok: false, status: 409, message: "An account with this email already exists." };
+      }
+
+      const id = crypto.randomUUID();
+      const passwordHash = hashPassword(password);
+      db.prepare(
+        `INSERT INTO users (id, name, email, role, active, password_hash, created_at, updated_at, last_login_at)
+         VALUES (?, ?, ?, 'admin', 1, ?, ?, ?, ?)`
+      ).run(id, cleanName, cleanEmail, passwordHash, now, now, now);
+
+      setSetting("setup_completed", "true");
+      const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      db.exec("COMMIT");
+
+      const session = createSession(id);
+      return {
+        ok: true,
+        status: 201,
+        message: "Admin account created. System is now live.",
+        user: toPublicUser(userRow),
+        sessionToken: session.token,
+        token: session.token,
+      };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {}
+      return { ok: false, status: 500, message: err?.message || "Initial admin setup failed." };
+    }
   }
 
   function bootstrapAdmin({ name, email, password, adminKey }) {
@@ -197,6 +297,7 @@ export function createAuthDb({
          VALUES (?, ?, ?, 'admin', 1, ?, ?, ?, ?)`
       ).run(id, cleanName, cleanEmail, passwordHash, now, now, now);
 
+      setSetting("setup_completed", "true");
       const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
       db.exec("COMMIT");
 
@@ -276,7 +377,76 @@ export function createAuthDb({
     };
   }
 
+  function loginAdmin({ adminKey, email, password }) {
+    if (typeof adminKey === "string" && adminKey.trim()) {
+      const configured = configuredAdminKey();
+      if (!configured) {
+        return { ok: false, status: 503, message: "Server ADMIN_KEY is not configured." };
+      }
+      if (!safeEqualText(adminKey.trim(), configured)) {
+        return { ok: false, status: 401, message: "Invalid administrator key." };
+      }
+      let adminRow = db
+        .prepare("SELECT * FROM users WHERE role = 'admin' AND active = 1 ORDER BY created_at ASC LIMIT 1")
+        .get();
+      if (!adminRow) {
+        const now = new Date().toISOString();
+        const id = "admin-key";
+        db.prepare(
+          `INSERT OR IGNORE INTO users (id, name, email, role, active, password_hash, created_at, updated_at, last_login_at)
+           VALUES (?, 'System Administrator', 'admin@system.local', 'admin', 1, ?, ?, ?, ?)`
+        ).run(id, hashPassword(configured), now, now, now);
+        adminRow = db.prepare("SELECT * FROM users WHERE id = ?").get(id);
+      }
+      const session = createSession(adminRow.id);
+      return {
+        ok: true,
+        status: 200,
+        message: "Administrator key verified.",
+        user: toPublicUser(adminRow),
+        token: session.token,
+      };
+    }
+
+    const emailErr = validateEmail(email);
+    if (emailErr) return { ok: false, status: 400, message: "Admin email and password are required." };
+    if (!String(password || "")) {
+      return { ok: false, status: 400, message: "Admin email and password are required." };
+    }
+
+    const cleanEmail = normalizeEmail(email);
+    const userRow = db.prepare("SELECT * FROM users WHERE email = ?").get(cleanEmail);
+    if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+      return { ok: false, status: 401, message: "Invalid administrator credentials." };
+    }
+    if (userRow.role !== "admin") {
+      return { ok: false, status: 403, message: "Administrator privileges required." };
+    }
+    if (!userRow.active) {
+      return { ok: false, status: 403, message: "Administrator account is suspended." };
+    }
+
+    const now = new Date().toISOString();
+    db.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").run(now, now, userRow.id);
+    const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(userRow.id);
+    const session = createSession(userRow.id);
+
+    return {
+      ok: true,
+      status: 200,
+      message: `Admin session active for ${updated.email}.`,
+      user: toPublicUser(updated),
+      token: session.token,
+    };
+  }
+
   function registerUser({ name, email, password }) {
+    if (!getSetupStatus().initialized) {
+      return { ok: false, status: 403, message: "Initial admin setup must be completed first." };
+    }
+    if (getSetting("registration_enabled", "true") === "false") {
+      return { ok: false, status: 403, message: "Registration is currently disabled by administrator." };
+    }
     const nameErr = validateName(name);
     if (nameErr) return { ok: false, status: 400, message: nameErr };
     const emailErr = validateEmail(email);
@@ -351,6 +521,38 @@ export function createAuthDb({
       userId
     );
     return { ok: true, status: 200, message: "Password updated." };
+  }
+
+  function updateProfile(userId, { name, currentPassword, newPassword }) {
+    const userRow = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
+    if (!userRow) return { ok: false, status: 404, message: "Account not found." };
+
+    let nextName = userRow.name;
+    if (name !== undefined && String(name).trim()) {
+      const nameErr = validateName(name);
+      if (nameErr) return { ok: false, status: 400, message: nameErr };
+      nextName = String(name).trim();
+    }
+
+    let nextPasswordHash = userRow.password_hash;
+    if (newPassword !== undefined && String(newPassword).length > 0) {
+      if (!verifyPassword(currentPassword || "", userRow.password_hash)) {
+        return { ok: false, status: 401, message: "Current password is incorrect." };
+      }
+      const pwErr = validatePassword(newPassword, 8);
+      if (pwErr) return { ok: false, status: 400, message: pwErr };
+      nextPasswordHash = hashPassword(newPassword);
+    }
+
+    const now = new Date().toISOString();
+    db.prepare("UPDATE users SET name = ?, password_hash = ?, updated_at = ? WHERE id = ?").run(
+      nextName,
+      nextPasswordHash,
+      now,
+      userId
+    );
+    const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
+    return { ok: true, status: 200, message: "Profile updated.", user: toPublicUser(updated) };
   }
 
   function listUsers() {
@@ -463,13 +665,18 @@ export function createAuthDb({
   }
 
   return {
+    getSetupStatus,
+    getPublicStatus,
+    completeInitialSetup,
     getStatus,
     bootstrapAdmin,
     login,
+    loginAdmin,
     registerUser,
     verifySession,
     revokeSession,
     changeOwnPassword,
+    updateProfile,
     listUsers,
     adminCreateUser,
     adminUpdateUser,

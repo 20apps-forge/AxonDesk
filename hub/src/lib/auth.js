@@ -1,4 +1,5 @@
 import { createContext, createElement, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { resolveAuthMode } from "../auth/authLogic";
 
 const AuthContext = createContext(null);
 
@@ -28,29 +29,36 @@ async function authFetch(path, { method = "GET", body } = {}) {
     headers["Content-Type"] = "application/json";
   }
 
-  const res = await fetch(`/api/auth${path}`, {
-    method,
-    headers,
-    credentials: "include",
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  try {
+    const res = await fetch(`/api/auth${path}`, {
+      method,
+      headers,
+      credentials: "include",
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
 
-  const data = await res.json().catch(() => ({
-    ok: false,
-    message: `Unexpected server response (${res.status}).`,
-  }));
+    const data = await res.json().catch(() => ({
+      ok: false,
+      message: `Unexpected server response (${res.status}).`,
+    }));
 
-  if (!res.ok && data.ok !== false) {
-    return { ok: false, message: data.message || `Request failed (${res.status}).` };
+    if (!res.ok && data.ok !== false) {
+      return { ok: false, message: data.message || `Request failed (${res.status}).` };
+    }
+    return data;
+  } catch (err) {
+    return {
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    };
   }
-  return data;
 }
 
 export function AuthProvider({ children }) {
   const [ready, setReady] = useState(false);
   const [initialized, setInitialized] = useState(null);
   const [user, setUser] = useState(null);
-  const mode = import.meta.env.DEV ? "demo" : "production";
+  const mode = resolveAuthMode(import.meta.env);
 
   const refreshSession = useCallback(async () => {
     try {
@@ -67,7 +75,13 @@ export function AuthProvider({ children }) {
         setUser(res.ok ? res.user : null);
       } else {
         const setupRes = await authFetch("/setup-status");
-        const isInit = Boolean(setupRes?.initialized);
+        if (!setupRes || setupRes.ok !== true) {
+          setInitialized(true);
+          setAuthToken(null);
+          setUser(null);
+          return;
+        }
+        const isInit = Boolean(setupRes.initialized);
         setInitialized(isInit);
         if (!isInit) {
           setAuthToken(null);

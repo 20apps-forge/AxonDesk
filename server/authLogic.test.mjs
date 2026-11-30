@@ -85,3 +85,83 @@ test("production SQLite bootstrap, lock, login, RBAC, and session lifecycle", as
 
   authDb.close();
 });
+
+test("production SQLite /setup lock, /admin/login, /profile, and register guard", async () => {
+  const authDb = createAuthDb({ dbPath: ":memory:", getAdminKey: () => "prod-secret-key" });
+  const app = createAuthRoutes(authDb);
+
+  // Before setup: initialized === false, register blocked
+  const preStatus = await app.request("http://localhost/setup-status").then((r) => r.json());
+  assert.equal(preStatus.initialized, false);
+
+  const preReg = await app.request("http://localhost/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+    body: JSON.stringify({ name: "User", email: "u@prod.local", password: "Password#123" }),
+  });
+  assert.equal(preReg.status, 403);
+
+  // Complete initial setup -> 201 and sets initialized === true
+  const setupRes = await app.request("http://localhost/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+    body: JSON.stringify({ email: "root@prod.local", password: "RootPass#2026" }),
+  });
+  assert.equal(setupRes.status, 201);
+  const setupJson = await setupRes.json();
+  assert.equal(setupJson.ok, true);
+  assert.equal(setupJson.user.role, "admin");
+  assert.ok(setupJson.sessionToken);
+
+  const postStatus = await app.request("http://localhost/setup-status").then((r) => r.json());
+  assert.equal(postStatus.initialized, true);
+
+  // Second /setup must return 403
+  const lockedRes = await app.request("http://localhost/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+    body: JSON.stringify({ email: "evil@prod.local", password: "RootPass#2026" }),
+  });
+  assert.equal(lockedRes.status, 403);
+  const lockedJson = await lockedRes.json();
+  assert.equal(lockedJson.message, "Initial admin setup is already completed.");
+
+  // Standard user cannot use /admin/login
+  const regRes = await app.request("http://localhost/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+    body: JSON.stringify({ name: "Op One", email: "op@prod.local", password: "UserPass#2026" }),
+  });
+  assert.equal(regRes.status, 201);
+  const regJson = await regRes.json();
+
+  const nonAdminLogin = await app.request("http://localhost/admin/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+    body: JSON.stringify({ email: "op@prod.local", password: "UserPass#2026" }),
+  });
+  assert.equal(nonAdminLogin.status, 403);
+
+  // Admin can sign in with email/password or ADMIN_KEY and update profile
+  const adminKeyLogin = await app.request("http://localhost/admin/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+    body: JSON.stringify({ adminKey: "prod-secret-key" }),
+  });
+  assert.equal(adminKeyLogin.status, 200);
+
+  const profRes = await app.request("http://localhost/profile", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "AxonDesk",
+      Authorization: `Bearer ${regJson.token}`,
+    },
+    body: JSON.stringify({ name: "Op Updated" }),
+  });
+  assert.equal(profRes.status, 200);
+  const profJson = await profRes.json();
+  assert.equal(profJson.user.name, "Op Updated");
+
+  authDb.close();
+});
