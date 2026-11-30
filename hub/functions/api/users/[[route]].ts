@@ -178,6 +178,91 @@ app.post("/mcp-hub/rotate", async (c) => {
   });
 });
 
+app.get("/mcp-clients", async (c) => {
+  const userId = getUserId(c.env);
+  return forwardJson(
+    await getStub(c.env).fetch(
+      `https://do/internal/users/mcp-clients?userId=${encodeURIComponent(userId)}`
+    )
+  );
+});
+
+const createMcpClientSchema = z.object({
+  name: z.string().trim().min(2).max(64),
+  auth_mode: z.enum(["no_auth", "auth"]),
+  auth_type: z.enum(["none", "bearer", "oauth2", "api_key", "query_token"]).optional(),
+  redirect_uris: z.union([z.array(z.string()), z.string()]).optional(),
+});
+
+app.post("/mcp-clients", async (c) => {
+  const userId = getUserId(c.env);
+  const raw = await c.req.json().catch(() => null);
+  const parsed = createMcpClientSchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json(
+      { ok: false, message: parsed.error.issues[0]?.message || "Invalid MCP client payload." },
+      400
+    );
+  }
+  const origin = new URL(c.req.url).origin;
+  return forwardJson(
+    await getStub(c.env).fetch("https://do/internal/users/mcp-clients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId, origin, ...parsed.data }),
+    })
+  );
+});
+
+const updateMcpClientSchema = z.object({
+  status: z.enum(["active", "revoked"]).optional(),
+  name: z.string().trim().min(2).max(64).optional(),
+});
+
+app.patch("/mcp-clients/:id", async (c) => {
+  const userId = getUserId(c.env);
+  const id = encodeURIComponent(c.req.param("id"));
+  const raw = await c.req.json().catch(() => ({}));
+  const parsed = updateMcpClientSchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json(
+      { ok: false, message: parsed.error.issues[0]?.message || "Invalid MCP client update payload." },
+      400
+    );
+  }
+  return forwardJson(
+    await getStub(c.env).fetch(`https://do/internal/users/mcp-clients/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId, ...parsed.data }),
+    })
+  );
+});
+
+app.post("/mcp-clients/:id/rotate", async (c) => {
+  const userId = getUserId(c.env);
+  const id = encodeURIComponent(c.req.param("id"));
+  const origin = new URL(c.req.url).origin;
+  return forwardJson(
+    await getStub(c.env).fetch(`https://do/internal/users/mcp-clients/${id}/rotate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId, origin }),
+    })
+  );
+});
+
+app.delete("/mcp-clients/:id", async (c) => {
+  const userId = getUserId(c.env);
+  const id = encodeURIComponent(c.req.param("id"));
+  return forwardJson(
+    await getStub(c.env).fetch(
+      `https://do/internal/users/mcp-clients/${id}?userId=${encodeURIComponent(userId)}`,
+      { method: "DELETE" }
+    )
+  );
+});
+
 app.get("/logs", async (c) => {
   const userId = getUserId(c.env);
   const params = new URLSearchParams({ userId });
@@ -194,6 +279,7 @@ const commandSchema = z.object({
   deviceId: z.string().trim().min(1),
   command: z.string().trim().min(1),
   timeout_sec: z.number().min(1).max(30).optional(),
+  shell: z.enum(["auto", "powershell"]).optional(),
 });
 
 app.post("/commands", async (c) => {
@@ -217,6 +303,7 @@ app.post("/commands", async (c) => {
         args: {
           command: parsed.data.command,
           timeout_sec: parsed.data.timeout_sec,
+          ...(parsed.data.shell ? { shell: parsed.data.shell } : {}),
         },
       }),
     })

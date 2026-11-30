@@ -1,4 +1,5 @@
 /api/* 404
 /mcp/* 404
 /ws/* 404
+/.well-known/* 404
 /* /index.html 200

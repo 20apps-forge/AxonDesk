@@ -73,6 +73,35 @@ CREATE TABLE system_settings (
   value TEXT NOT NULL
 );
 -- Seeded defaults: setup_completed='false', registration_enabled='true', default_max_ram='85', default_max_cpu='90', default_timeout_sec='15'
+
+CREATE TABLE mcp_clients (
+  id              TEXT PRIMARY KEY,                 -- e.g. cli_<hex>
+  user_id         TEXT NOT NULL,
+  name            TEXT NOT NULL,
+  auth_mode       TEXT NOT NULL,                    -- no_auth | auth
+  auth_type       TEXT NOT NULL,                    -- none | bearer | oauth2 | api_key | query_token
+  secret_hash     TEXT NOT NULL,                    -- SHA-256 hash of secret/token/slug
+  secret_prefix   TEXT NOT NULL,                    -- 8-char display prefix
+  oauth_client_id TEXT UNIQUE,                      -- axc_<hex> for oauth2 clients
+  redirect_uris   TEXT,                             -- JSON array of allowed HTTPS/localhost URIs
+  status          TEXT NOT NULL DEFAULT 'active',   -- active | revoked
+  last_used_at    TEXT,
+  created_at      TEXT NOT NULL
+);
+
+CREATE TABLE oauth_tokens (
+  token_hash      TEXT PRIMARY KEY,                 -- SHA-256 hash of code/access/refresh token
+  token_type      TEXT NOT NULL,                    -- auth_code | access_token | refresh_token
+  client_id       TEXT NOT NULL,
+  user_id         TEXT NOT NULL,
+  redirect_uri    TEXT,
+  code_challenge  TEXT,                             -- PKCE challenge
+  code_method     TEXT,                             -- S256 | plain
+  scope           TEXT,
+  expires_at      TEXT NOT NULL,
+  consumed        INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL
+);
 ```
 
 ## 3. WebSocket Protocol — `GET /ws/agent`
@@ -121,9 +150,20 @@ Final chunk flagged with `seq == total - 1`; hub/agent ACKs per chunk. SHA-256 v
 
 ## 4. MCP Endpoints — `/mcp/hub` (Unified) & `/mcp/:deviceId` (Per-Device)
 
-### 4.1 Unified Multi-Device Hub — `/mcp/hub`
+### 4.1 Unified Multi-Device Hub — `/mcp/hub` & No-Auth Isolated Path `/mcp/c/:clientId/:secretSlug`
 - Transport: **Streamable HTTP** (JSON-RPC 2.0 over POST).
-- Auth: `?token=<user_mcp_token>` query param OR `Authorization: Bearer <user_mcp_token>` header. Validated against `users.mcp_token_hash` (managed via `GET /api/users/mcp-hub` and `POST /api/users/mcp-hub/rotate`).
+- Universal Multi-Auth (`mcp_clients` + legacy `users.mcp_token_hash`):
+  1. **No Auth (Isolated Secret Path):** `POST /mcp/c/:clientId/:secretSlug` — validates `secretSlug` against `mcp_clients.secret_hash` (constant-time SHA-256), works for ChatGPT Custom MCP (No Auth) and auth-incapable tools.
+  2. **Bearer Token:** `Authorization: Bearer <token>` on `/mcp/hub` (matches `mcp_clients` `bearer` token, OAuth 2.0 `access_token`, or legacy `users.mcp_token_hash`).
+  3. **OAuth 2.0 (PKCE + Discovery + DCR):** `Authorization: Bearer <oauth_access_token>` issued via `/.well-known/oauth-protected-resource` (RFC 9728), `/.well-known/oauth-authorization-server` (RFC 8414), `POST /api/oauth/register` (RFC 7591), `GET/POST /api/oauth/authorize` (redirects to `/users/login?next=...` if unauthenticated, renders escaped consent page, issues single-use PKCE auth code), and `POST /api/oauth/token` (`authorization_code` + PKCE `S256`/`plain`, `client_credentials` + HTTP Basic, `refresh_token` rotation). Unauthenticated requests to `/mcp/hub` return HTTP `401` with `WWW-Authenticate: Bearer resource_metadata="<origin>/.well-known/oauth-protected-resource"`.
+  4. **API Key:** `X-API-Key: <key>` header on `/mcp/hub`.
+  5. **Query Token:** `/mcp/hub?token=<token>` (matches `mcp_clients` `query_token` or legacy `users.mcp_token_hash`).
+- Client Management API (`/api/users/mcp-clients`):
+  - `GET /api/users/mcp-clients` — list user's MCP clients (masked prefixes, status, `last_used_at`).
+  - `POST /api/users/mcp-clients` — create client (`name`, `auth_mode`, `auth_type`, optional `redirect_uris`); returns one-time `rawSecret` + `endpointUrl`.
+  - `PATCH /api/users/mcp-clients/:id` — toggle `status` (`active` | `revoked`) and revoke active OAuth tokens on revocation.
+  - `POST /api/users/mcp-clients/:id/rotate` — rotate secret/token/slug and invalidate prior OAuth tokens; returns new one-time `rawSecret` + `endpointUrl`.
+  - `DELETE /api/users/mcp-clients/:id` — delete client and cascade-delete associated `oauth_tokens`.
 - Live Context Injection: `initialize` returns `instructions` listing the user's live device nicknames and statuses so AI clients know exact target names immediately.
 - Device Resolution (`resolveUserDevice`):
   - Omitted `device`: auto-selects when the user has exactly 1 online unpaused device; otherwise returns `DeviceRequired`.
@@ -166,7 +206,7 @@ Every `tools/call` result is `{ ok, device?, device_id?, message, data? }` where
   - Route Guard (`SetupGuard`): while `initialized === false`, `/`, `/users/*`, and `/admin/*` lock/redirect to `/setup` (`AdminSetupPage.jsx`); once `initialized === true`, `/setup` permanently locks and redirects to `/admin/dashboard` (if admin) or `/` (public live).
 - Routes:
   - Public (`/`): live service status, capabilities, `/users/login`, `/users/register`, `/admin/login`.
-  - User Workspace (`/users/*`): `/users/login`, `/users/register`, `/users/`, `/users/dashboard`, `/users/devices`, `/users/devices/:id`, `/users/files`, `/users/logs`, `/users/settings`.
+  - User Workspace (`/users/*`): `/users/login`, `/users/register`, `/users/`, `/users/dashboard`, `/users/devices`, `/users/devices/:id`, `/users/mcp-settings`, `/users/files`, `/users/logs`, `/users/settings`.
   - Admin Panel (`/admin/*`): `/admin/login`, `/admin/`, `/admin/dashboard`, `/admin/users`, `/admin/devices`, `/admin/logs`, `/admin/settings`.
-- Refresh-safe via history router + Cloudflare Pages `hub/public/_redirects` (`/* /index.html 200` excluding `/api/*`, `/mcp/*`, `/ws/*`).
+- Refresh-safe via history router + Cloudflare Pages `hub/public/_redirects` (`/* /index.html 200` excluding `/api/*`, `/mcp/*`, `/ws/*`, `/.well-known/*`).
 - All visuals via `src/components/ui` + `globals.css`; exact backend/agent `message` strings shown verbatim in toasts and log rows.

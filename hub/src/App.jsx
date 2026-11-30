@@ -12,6 +12,7 @@ import { UserDashboardPage } from "./pages/users/UserDashboardPage";
 import { UserDevicesPage } from "./pages/users/UserDevicesPage";
 import { UserFilesPage } from "./pages/users/UserFilesPage";
 import { UserLogsPage } from "./pages/users/UserLogsPage";
+import { UserMcpSettingsPage } from "./pages/users/UserMcpSettingsPage";
 import { UserSettingsPage } from "./pages/users/UserSettingsPage";
 import { AdminLoginPage } from "./pages/admin/AdminLoginPage";
 import { AdminSetupPage } from "./pages/admin/AdminSetupPage";
@@ -22,6 +23,7 @@ import { AdminLogsPage } from "./pages/admin/AdminLogsPage";
 import { AdminSettingsPage } from "./pages/admin/AdminSettingsPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { api } from "./lib/api";
+import { sanitizePostLoginRedirect } from "./lib/mcpClients";
 
 function RedirectTo({ to }) {
   const navigate = useNavigate();
@@ -31,13 +33,36 @@ function RedirectTo({ to }) {
   return null;
 }
 
+function LoginRedirectWithNext() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    const nextRaw =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search).get("next")
+        : null;
+    const safeNext = sanitizePostLoginRedirect(nextRaw);
+    if (safeNext) {
+      if (safeNext.startsWith("/api/oauth/authorize")) {
+        window.location.assign(safeNext);
+        return;
+      }
+      navigate(safeNext, { replace: true });
+      return;
+    }
+    navigate("/users/dashboard", { replace: true });
+  }, [navigate]);
+  return null;
+}
+
 function UserWorkspace() {
   const [devices, setDevices] = useState([]);
   const [logs, setLogs] = useState([]);
   const [mcpHubUrl, setMcpHubUrl] = useState("");
+  const [mcpClients, setMcpClients] = useState([]);
   const [loadingDevices, setLoadingDevices] = useState(false);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [loadingMcpHub, setLoadingMcpHub] = useState(false);
+  const [loadingMcpClients, setLoadingMcpClients] = useState(false);
   const [rotatingMcpHub, setRotatingMcpHub] = useState(false);
   const [runningCommand, setRunningCommand] = useState(false);
   const [sendingFiles, setSendingFiles] = useState(false);
@@ -85,16 +110,30 @@ function UserWorkspace() {
     }
   }, []);
 
+  const refreshMcpClients = useCallback(async () => {
+    setLoadingMcpClients(true);
+    try {
+      const res = await api.listMcpClients();
+      if (res.ok && Array.isArray(res.clients)) {
+        setMcpClients(res.clients);
+      }
+      return res;
+    } finally {
+      setLoadingMcpClients(false);
+    }
+  }, []);
+
   const refreshAll = useCallback(async () => {
     const [devRes, logRes] = await Promise.all([
       refreshDevices(),
       refreshLogs(),
       refreshMcpHub(),
+      refreshMcpClients(),
     ]);
     if (devRes?.ok) return devRes;
     if (logRes?.ok) return logRes;
     return devRes;
-  }, [refreshDevices, refreshLogs, refreshMcpHub]);
+  }, [refreshDevices, refreshLogs, refreshMcpHub, refreshMcpClients]);
 
   useEffect(() => {
     refreshAll();
@@ -174,11 +213,35 @@ function UserWorkspace() {
     return res;
   };
 
+  const handleCreateMcpClient = async (payload) => {
+    const res = await api.createMcpClient(payload);
+    if (res?.ok) await refreshMcpClients();
+    return res;
+  };
+
+  const handleToggleMcpClientStatus = async (clientId, status) => {
+    const res = await api.updateMcpClient(clientId, { status });
+    if (res?.ok) await refreshMcpClients();
+    return res;
+  };
+
+  const handleRotateMcpClient = async (clientId) => {
+    const res = await api.rotateMcpClient(clientId);
+    if (res?.ok) await refreshMcpClients();
+    return res;
+  };
+
+  const handleDeleteMcpClient = async (clientId) => {
+    const res = await api.deleteMcpClient(clientId);
+    if (res?.ok) await refreshMcpClients();
+    return res;
+  };
+
   return (
     <UserLayout online={hubOnline}>
       <Routes
         routes={[
-          { path: "/users/login", element: <RedirectTo to="/users/dashboard" /> },
+          { path: "/users/login", element: <LoginRedirectWithNext /> },
           { path: "/users/register", element: <RedirectTo to="/users/dashboard" /> },
           {
             path: "/users",
@@ -274,6 +337,20 @@ function UserWorkspace() {
                 running={runningCommand}
                 loading={loadingLogs}
                 loadingDevices={loadingDevices}
+              />
+            ),
+          },
+          {
+            path: "/users/mcp-settings",
+            element: (
+              <UserMcpSettingsPage
+                clients={mcpClients}
+                loading={loadingMcpClients}
+                onRefresh={refreshMcpClients}
+                onCreate={handleCreateMcpClient}
+                onToggleStatus={handleToggleMcpClientStatus}
+                onRotate={handleRotateMcpClient}
+                onDelete={handleDeleteMcpClient}
               />
             ),
           },

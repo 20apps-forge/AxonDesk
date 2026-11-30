@@ -27,6 +27,7 @@ Persistent context for all agents working on this repo. Read `AGENTS.md`, `proje
 | Public Product Landing | Desktop Commander-style landing page at `/` (Navbar jump links, 2-col Hero + live AI-to-PC terminal showcase, Supported MCP Clients, 3x2 Capabilities, 3-step Quickstart, Guardrails, clean Footer; zero `Demo` badge or `/admin/*` links on `/`) | ✅ Complete |
 | Desktop Agent (`agent/`) | Modular hardware-guarded Python WSS agent (`agent.py`, `guardrails.py`, `tools.py`, `tray.py`), 100% `AxonHubDO` protocol aligned, Nuitka `build.bat` (`AxonDesk.exe`), and `test_agent.py` (13/13 tests passing) | ✅ Complete |
 | Multi-Device Nicknames & Unified MCP Hub | Per-user unique device nicknames (Add/Inline Edit/Save via `PATCH /api/users/devices/:id`), personal Unified Multi-Device MCP endpoint (`/mcp/hub` + `GET/POST /api/users/mcp-hub[/rotate]`), `list_devices` tool + nickname-routed tool calls across DO, Pages Functions, Node server, and compact UI | ✅ Complete |
+| Universal Multi-Auth MCP Settings & OAuth 2.0 | `/users/mcp-settings` Client Manager + all 5 auth modes (`No Auth` `/mcp/c/:clientId/:secretSlug`, `Bearer`, `OAuth 2.0` PKCE/RFC 9728/8414/7591, `API Key`, `Query Token`), one-time credentials + copyable ChatGPT/Claude/Cursor/VS Code configs, rotate/revoke/delete, full DO + Pages Functions + Node parity | ✅ Complete |
 
 ## Locked UI rules (summary — full contract in `project/UI_DESIGN_SYSTEM.md`)
 

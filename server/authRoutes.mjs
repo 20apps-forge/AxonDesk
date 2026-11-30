@@ -108,13 +108,26 @@ export function verifySameOriginOrHeader(c, allowedOriginsRaw = process.env.ALLO
   return true;
 }
 
-export function createAuthRoutes(authDb, { hasLiveSocket = () => false } = {}) {
+export function createAuthRoutes(
+  authDb,
+  {
+    hasLiveSocket = () => false,
+    getAllowedOrigins = () => process.env.ALLOWED_ORIGINS || "",
+    skipCsrfGuard = false,
+    closeDeviceSockets = null,
+  } = {}
+) {
   const router = new Hono();
 
   router.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
-    if (c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS") {
-      if (!verifySameOriginOrHeader(c)) {
+    if (
+      !skipCsrfGuard &&
+      c.req.method !== "GET" &&
+      c.req.method !== "HEAD" &&
+      c.req.method !== "OPTIONS"
+    ) {
+      if (!verifySameOriginOrHeader(c, getAllowedOrigins())) {
         return c.json({ ok: false, message: "Cross-origin state mutation blocked." }, 403);
       }
     }
@@ -341,9 +354,16 @@ export function createAuthRoutes(authDb, { hasLiveSocket = () => false } = {}) {
     if (!body || typeof body !== "object") {
       return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
     }
-    const result = authDb.adminUpdateUser(actor, c.req.param("id"), body);
+    const targetId = decodeURIComponent(c.req.param("id"));
+    const result = authDb.adminUpdateUser(actor, targetId, body);
     if (!result.ok) {
       return c.json({ ok: false, message: result.message }, result.status);
+    }
+    if (typeof closeDeviceSockets === "function" && result.user?.status === "suspended") {
+      const owned = authDb.listUserDevices(targetId, () => false);
+      for (const d of owned) {
+        closeDeviceSockets(d.id, 4003, "User suspended by administrator");
+      }
     }
     return c.json({ ok: true, message: result.message, user: result.user }, result.status);
   });
@@ -355,7 +375,15 @@ export function createAuthRoutes(authDb, { hasLiveSocket = () => false } = {}) {
     if (actor.role !== "admin") {
       return c.json({ ok: false, message: "Admin privileges required." }, 403);
     }
-    const result = authDb.adminDeleteUser(actor, c.req.param("id"));
+    const targetId = decodeURIComponent(c.req.param("id"));
+    const owned =
+      typeof closeDeviceSockets === "function" ? authDb.listUserDevices(targetId, () => false) : [];
+    const result = authDb.adminDeleteUser(actor, targetId);
+    if (result.ok && typeof closeDeviceSockets === "function") {
+      for (const d of owned) {
+        closeDeviceSockets(d.id, 4003, "User deleted by administrator");
+      }
+    }
     return c.json({ ok: result.ok, message: result.message }, result.status);
   });
 

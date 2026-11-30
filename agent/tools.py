@@ -36,8 +36,13 @@ from guardrails import (
 )
 
 MAX_DIR_ENTRIES = 100
+MAX_TOTAL_DIR_ENTRIES = 500
 DEFAULT_LIST_DEPTH = 2
 MAX_LIST_DEPTH = 5
+MAX_WRITE_BYTES = 5 * 1024 * 1024
+MAX_WRITE_B64_CHARS = ((MAX_WRITE_BYTES + 2) // 3) * 4 + 1024
+MAX_TRANSFER_BYTES = 10 * 1024 * 1024
+MAX_TRANSFER_B64_CHARS = ((MAX_TRANSFER_BYTES + 2) // 3) * 4 + 1024
 
 
 def _default_upload_dir() -> Path:
@@ -247,15 +252,27 @@ class ToolExecutor:
         }
 
     def write_file(self, args: dict) -> dict:
+        allowed, reason, _ = self.guardrails.breaker.check()
+        if not allowed:
+            return {"ok": False, "error": reason}
+
         target = resolve_safe_path(args.get("path", ""), self.allowed_directories)
         mode = str(args.get("mode") or "rewrite").strip().lower()
         if mode not in ("rewrite", "append"):
             raise ValueError("Invalid write_file mode; expected 'rewrite' or 'append'.")
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-
         if args.get("content_base64") is not None:
-            raw_bytes = base64.b64decode(str(args.get("content_base64") or ""))
+            raw_b64 = str(args.get("content_base64") or "")
+            if len(raw_b64) > MAX_WRITE_B64_CHARS:
+                raise ValueError(
+                    f"WritePayloadTooLarge: Payload exceeds maximum allowed size of {MAX_WRITE_BYTES} bytes."
+                )
+            raw_bytes = base64.b64decode(raw_b64)
+            if len(raw_bytes) > MAX_WRITE_BYTES:
+                raise ValueError(
+                    f"WritePayloadTooLarge: Payload ({len(raw_bytes)} bytes) exceeds maximum allowed size of {MAX_WRITE_BYTES} bytes."
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
             open_mode = "ab" if mode == "append" else "wb"
             with target.open(open_mode) as fh:
                 fh.write(raw_bytes)
@@ -263,6 +280,11 @@ class ToolExecutor:
         else:
             text = str(args.get("content") if args.get("content") is not None else "")
             encoded = text.encode("utf-8")
+            if len(encoded) > MAX_WRITE_BYTES:
+                raise ValueError(
+                    f"WritePayloadTooLarge: Payload ({len(encoded)} bytes) exceeds maximum allowed size of {MAX_WRITE_BYTES} bytes."
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
             open_mode = "a" if mode == "append" else "w"
             with target.open(open_mode, encoding="utf-8") as fh:
                 fh.write(text)
@@ -293,6 +315,8 @@ class ToolExecutor:
 
         def walk_dir(current: Path, current_depth: int) -> None:
             nonlocal truncated
+            if truncated and len(entries) >= MAX_TOTAL_DIR_ENTRIES:
+                return
             try:
                 children = sorted(
                     current.iterdir(),
@@ -301,11 +325,20 @@ class ToolExecutor:
             except PermissionError:
                 return
 
+            if not children:
+                return
+            if len(entries) >= MAX_TOTAL_DIR_ENTRIES:
+                truncated = True
+                return
+
             if len(children) > MAX_DIR_ENTRIES:
                 truncated = True
                 children = children[:MAX_DIR_ENTRIES]
 
             for child in children:
+                if len(entries) >= MAX_TOTAL_DIR_ENTRIES:
+                    truncated = True
+                    return
                 is_dir = child.is_dir()
                 try:
                     size = 0 if is_dir else child.stat().st_size
@@ -323,6 +356,8 @@ class ToolExecutor:
                 )
                 if is_dir and current_depth < depth:
                     walk_dir(child, current_depth + 1)
+                    if truncated and len(entries) >= MAX_TOTAL_DIR_ENTRIES:
+                        return
 
         walk_dir(target, 1)
         return {
@@ -446,14 +481,24 @@ class ToolExecutor:
 
     def handle_file_chunk(self, msg: dict) -> dict:
         self._evict_stale_transfers()
-        transfer_id = str(msg.get("transfer_id") or "")
-        seq = int(msg.get("seq") or 0)
-        total = max(1, int(msg.get("total") or 1))
+        transfer_id = str(msg.get("transfer_id") or "").strip()
+        seq = 0
         name = Path(str(msg.get("name") or "upload.bin")).name
-        request_id = str(msg.get("request_id") or f"{transfer_id}:{seq}")
+        request_id = str(msg.get("request_id") or f"{transfer_id}:0")
         multi_file = bool(msg.get("multi_file"))
 
         try:
+            seq = int(msg.get("seq") if msg.get("seq") is not None else 0)
+            request_id = str(msg.get("request_id") or f"{transfer_id}:{seq}")
+            raw_total = int(msg.get("total") if msg.get("total") is not None else 1)
+            if not transfer_id:
+                raise ValueError("Missing transfer_id.")
+            if raw_total < 1:
+                raise ValueError(f"Invalid total chunk count: {raw_total}.")
+            total = raw_total
+            if seq < 0 or seq >= total:
+                raise ValueError(f"Invalid chunk sequence {seq} for total {total}.")
+
             raw_dest = str(msg.get("remote_path") or msg.get("remotePath") or name).strip()
             default_base = _default_upload_dir()
             dest = resolve_safe_path(raw_dest, self.allowed_directories, default_base=default_base)
@@ -473,14 +518,34 @@ class ToolExecutor:
             chunk_b64 = str(msg.get("data") or "")
             state = self._transfers.setdefault(
                 transfer_id,
-                {"dest": dest, "total": total, "chunks": {}, "updated_at": now},
+                {"dest": dest, "total": total, "chunks": {}, "total_b64_chars": 0, "updated_at": now},
             )
+            if state["total"] != total:
+                raise ValueError(
+                    f"Inconsistent chunk total for transfer '{transfer_id}': expected {state['total']}, got {total}."
+                )
+            prev_b64 = state["chunks"].get(seq, "")
+            next_b64_chars = int(state.get("total_b64_chars", 0)) - len(prev_b64) + len(chunk_b64)
+            if next_b64_chars > MAX_TRANSFER_B64_CHARS:
+                raise ValueError(
+                    f"Transfer exceeds maximum allowed size of {MAX_TRANSFER_BYTES} bytes."
+                )
             state["updated_at"] = now
+            state["total_b64_chars"] = next_b64_chars
             state["chunks"][seq] = chunk_b64
 
             if seq == total - 1:
-                assembled_b64 = "".join(state["chunks"].get(i, "") for i in range(total))
+                missing = [i for i in range(total) if i not in state["chunks"]]
+                if missing:
+                    raise ValueError(
+                        f"Incomplete file transfer: received {len(state['chunks'])}/{total} chunks (missing chunk {missing[0]})."
+                    )
+                assembled_b64 = "".join(state["chunks"][i] for i in range(total))
                 payload = base64.b64decode(assembled_b64)
+                if len(payload) > MAX_TRANSFER_BYTES:
+                    raise ValueError(
+                        f"Transfer ({len(payload)} bytes) exceeds maximum allowed size of {MAX_TRANSFER_BYTES} bytes."
+                    )
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(payload)
                 self._transfers.pop(transfer_id, None)
@@ -507,7 +572,8 @@ class ToolExecutor:
                 "error": None,
             }
         except Exception as exc:  # noqa: BLE001
-            self._transfers.pop(transfer_id, None)
+            if transfer_id:
+                self._transfers.pop(transfer_id, None)
             err_msg = f"FileTransferFailed: {exc}"
             return {
                 "type": "file_chunk_ack",

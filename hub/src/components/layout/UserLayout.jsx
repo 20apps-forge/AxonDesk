@@ -7,6 +7,7 @@ import { Footer } from "./Footer";
 const USER_NAV = [
   { to: "/users/dashboard", label: "Dashboard", shortLabel: "Home", icon: "dashboard" },
   { to: "/users/devices", label: "Devices", shortLabel: "Devices", icon: "devices" },
+  { to: "/users/mcp-settings", label: "MCP Settings", shortLabel: "MCP", icon: "link" },
   { to: "/users/files", label: "Files", shortLabel: "Files", icon: "files" },
   { to: "/users/logs", label: "Command logs", shortLabel: "Logs", icon: "logs" },
   { to: "/users/settings", label: "Settings", shortLabel: "Settings", icon: "settings" },

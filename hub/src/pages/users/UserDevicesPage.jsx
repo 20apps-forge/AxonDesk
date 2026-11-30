@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "../../router/AppRouter";
 import { DeviceList } from "../../components/sections/DeviceList";
 import { McpEndpoints, UnifiedMcpCard } from "../../components/sections/McpEndpoints";
 import { Badge, Button, Card, Form, Icon, Input, Modal, Text } from "../../components/ui";
+import { getHubSettings } from "../../lib/api";
 import { toast } from "../../lib/toast";
 
 const STATUS_TONE = {
@@ -39,7 +40,10 @@ export function UserDevicesPage({
   const [detailDraft, setDetailDraft] = useState("");
   const [savingDetail, setSavingDetail] = useState(false);
 
-  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const origin = (
+    getHubSettings().hubUrl ||
+    (typeof window !== "undefined" ? window.location.origin : "")
+  ).replace(/\/+$/, "");
   const wsProto = origin.startsWith("https://") ? "wss://" : "ws://";
   const host = origin.replace(/^https?:\/\//, "");
 

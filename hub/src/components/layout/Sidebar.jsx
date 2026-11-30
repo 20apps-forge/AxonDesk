@@ -10,7 +10,7 @@ export function Sidebar({
   onClose,
 }) {
   const { pathname } = useLocation();
-  const mobileItems = items.slice(0, 5);
+  const mobileItems = items.slice(0, 6);
 
   return (
     <>

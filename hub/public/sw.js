@@ -1,4 +1,4 @@
-const CACHE_NAME = "axondesk-v3";
+const CACHE_NAME = "axondesk-v4";
 const SHELL_ASSETS = ["/", "/index.html", "/manifest.webmanifest"];
 
 self.addEventListener("install", (event) => {
@@ -30,6 +30,7 @@ self.addEventListener("fetch", (event) => {
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/mcp/") ||
     url.pathname.startsWith("/ws/") ||
+    url.pathname.startsWith("/.well-known/") ||
     url.pathname.startsWith("/@vite") ||
     url.pathname.startsWith("/@react-refresh") ||
     url.pathname.startsWith("/src/") ||

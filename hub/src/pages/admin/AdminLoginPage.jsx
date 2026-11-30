@@ -1,19 +1,26 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useLocation, useNavigate } from "../../router/AppRouter";
 import { useAuth } from "../../lib/auth";
 import { Badge, Button, Card, Form, Icon, Input, Text } from "../../components/ui";
 import { toast } from "../../lib/toast";
 
 export function AdminLoginPage() {
-  const { user, loginAdmin, logout } = useAuth();
+  const { user, adminKeyConfigured, loginAdmin, logout } = useAuth();
   const { pathname } = useLocation();
   const navigate = useNavigate();
 
-  const [tab, setTab] = useState("key");
+  const [tab, setTab] = useState(() => (adminKeyConfigured === false ? "account" : "key"));
+  const [userToggledTab, setUserToggledTab] = useState(false);
   const [adminKey, setAdminKey] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!userToggledTab && adminKeyConfigured === false) {
+      setTab("account");
+    }
+  }, [adminKeyConfigured, userToggledTab]);
   const [errorMsg, setErrorMsg] = useState("");
   const [theme, setTheme] = useState(() =>
     typeof document !== "undefined"
@@ -106,6 +113,7 @@ export function AdminLoginPage() {
               size="sm"
               variant={tab === "key" ? "primary" : "ghost"}
               onClick={() => {
+                setUserToggledTab(true);
                 setTab("key");
                 setErrorMsg("");
               }}
@@ -116,6 +124,7 @@ export function AdminLoginPage() {
               size="sm"
               variant={tab === "account" ? "primary" : "ghost"}
               onClick={() => {
+                setUserToggledTab(true);
                 setTab("account");
                 setErrorMsg("");
               }}

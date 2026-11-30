@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import crypto from "node:crypto";
 
 const MAX_TIMEOUT_MS = 30_000;
-const CHUNK_CHAR_SIZE = 48_000;
+const CHUNK_CHAR_SIZE = 65_536;
 const MAX_FILES_PER_BATCH = 20;
 const MAX_FILE_B64_CHARS = 7_000_000;
 const MAX_BATCH_B64_CHARS = 14_000_000;
@@ -283,6 +283,65 @@ export function createUserWorkspaceRoutes(authDb, broker) {
     });
   });
 
+  router.get("/mcp-clients", (c) => {
+    const user = c.get("sessionUser");
+    const result = authDb.listMcpClients(user.id);
+    return c.json(result.body, result.status);
+  });
+
+  router.post("/mcp-clients", async (c) => {
+    const user = c.get("sessionUser");
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return c.json({ ok: false, message: "Invalid MCP client payload." }, 400);
+    }
+    const origin = new URL(c.req.url).origin;
+    const result = authDb.createMcpClient({
+      userId: user.id,
+      name: body.name,
+      auth_mode: body.auth_mode,
+      auth_type: body.auth_type,
+      redirect_uris: body.redirect_uris,
+      origin,
+    });
+    return c.json(result.body, result.status);
+  });
+
+  router.patch("/mcp-clients/:id", async (c) => {
+    const user = c.get("sessionUser");
+    const id = decodeURIComponent(c.req.param("id"));
+    const body = await c.req.json().catch(() => ({}));
+    const result = authDb.toggleMcpClientStatus({
+      userId: user.id,
+      clientId: id,
+      status: body?.status,
+      name: body?.name,
+    });
+    return c.json(result.body, result.status);
+  });
+
+  router.post("/mcp-clients/:id/rotate", (c) => {
+    const user = c.get("sessionUser");
+    const id = decodeURIComponent(c.req.param("id"));
+    const origin = new URL(c.req.url).origin;
+    const result = authDb.rotateMcpClientSecret({
+      userId: user.id,
+      clientId: id,
+      origin,
+    });
+    return c.json(result.body, result.status);
+  });
+
+  router.delete("/mcp-clients/:id", (c) => {
+    const user = c.get("sessionUser");
+    const id = decodeURIComponent(c.req.param("id"));
+    const result = authDb.deleteMcpClient({
+      userId: user.id,
+      clientId: id,
+    });
+    return c.json(result.body, result.status);
+  });
+
   router.get("/logs", (c) => {
     const user = c.get("sessionUser");
     const deviceId = c.req.query("deviceId") || "";
@@ -517,8 +576,15 @@ export function createAdminWorkspaceRoutes(authDb, broker) {
         action: "pause",
         reason: "Force disconnected by administrator",
       });
+    } else {
+      broker.sendControlToDevice(id, {
+        type: "control",
+        action: "resume",
+        reason: "Resumed by administrator",
+      });
     }
-    const result = authDb.adminKillDevice(id, nextPaused);
+    const hasLive = !nextPaused && broker.hasLiveSocket(id);
+    const result = authDb.adminKillDevice(id, nextPaused, hasLive);
     return c.json(result.body, result.status);
   });
 

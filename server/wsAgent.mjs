@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HEARTBEAT_STALE_MS = 30_000;
 const MAX_TIMEOUT_MS = 30_000;
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const AUTH_TIMEOUT_MS = 10_000;
 
 function encodeWsFrame(opcode, payloadBuf) {
   const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf || "");
@@ -43,7 +45,7 @@ function tryDecodeWsFrame(buffer) {
   } else if (payloadLen === 127) {
     if (buffer.length < offset + 8) return null;
     const bigLen = buffer.readBigUInt64BE(offset);
-    if (bigLen > BigInt(16 * 1024 * 1024)) {
+    if (bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
       throw new Error("WebSocket frame exceeds 16 MB limit.");
     }
     payloadLen = Number(bigLen);
@@ -80,7 +82,9 @@ class NodeWsClient {
     this.userId = "";
     this._buffer = Buffer.alloc(0);
     this._fragments = [];
+    this._fragmentBytes = 0;
     this._fragmentOpcode = null;
+    this._authTimer = null;
   }
 
   sendJson(obj) {
@@ -114,11 +118,13 @@ class NodeWsClient {
   }
 }
 
-export function createAgentBroker(authDb) {
+export function createAgentBroker(authDb, { authTimeoutMs = AUTH_TIMEOUT_MS } = {}) {
   /** @type {Map<string, Set<NodeWsClient>>} */
   const deviceSockets = new Map();
   /** @type {Map<string, (res: any) => void>} */
   const pending = new Map();
+  /** @type {Map<string, string>} */
+  const pendingDevice = new Map();
 
   function getSockets(deviceId) {
     return Array.from(deviceSockets.get(deviceId) || []);
@@ -137,7 +143,24 @@ export function createAgentBroker(authDb) {
     set.add(client);
   }
 
+  function failPendingForDevice(deviceId) {
+    const msg = "DeviceDisconnected: Agent disconnected before completing request.";
+    for (const [reqId, devId] of Array.from(pendingDevice.entries())) {
+      if (devId === deviceId) {
+        pendingDevice.delete(reqId);
+        const resolver = pending.get(reqId);
+        if (resolver) {
+          resolver({ ok: false, message: msg, error: msg });
+        }
+      }
+    }
+  }
+
   function removeSocket(client) {
+    if (client._authTimer) {
+      clearTimeout(client._authTimer);
+      client._authTimer = null;
+    }
     if (!client.deviceId) return;
     const set = deviceSockets.get(client.deviceId);
     if (set) {
@@ -145,6 +168,7 @@ export function createAgentBroker(authDb) {
       if (set.size === 0) {
         deviceSockets.delete(client.deviceId);
         authDb.markDeviceDisconnected(client.deviceId);
+        failPendingForDevice(client.deviceId);
       }
     }
   }
@@ -154,6 +178,15 @@ export function createAgentBroker(authDb) {
       if (controlFrame) client.sendJson(controlFrame);
       client.close(code, reason);
     }
+  }
+
+  // Register automatic WS disconnection hook on user suspend/delete (AUDIT-08)
+  if (typeof authDb?.setOnDevicesRevoked === "function") {
+    authDb.setOnDevicesRevoked((deviceIds, reason) => {
+      for (const devId of deviceIds) {
+        closeDeviceSockets(devId, 4003, reason || "Access revoked by administrator");
+      }
+    });
   }
 
   function sendControlToDevice(deviceId, frame) {
@@ -179,11 +212,13 @@ export function createAgentBroker(authDb) {
         if (settled) return;
         settled = true;
         pending.delete(requestId);
+        pendingDevice.delete(requestId);
         clearTimeout(timer);
         resolve(res);
       };
 
       pending.set(requestId, finish);
+      pendingDevice.set(requestId, deviceId);
 
       const timer = setTimeout(() => {
         finish({
@@ -226,6 +261,10 @@ export function createAgentBroker(authDb) {
         }
       }
 
+      if (client._authTimer) {
+        clearTimeout(client._authTimer);
+        client._authTimer = null;
+      }
       client.authenticated = true;
       client.deviceId = deviceId;
       client.userId = check.userId;
@@ -327,6 +366,7 @@ export function createAgentBroker(authDb) {
 
       let preAuth = false;
       let preUserId = "";
+      let prePaused = false;
       if (token) {
         const check = authDb.verifyDeviceCredentials(deviceId, token);
         if (!check.ok) {
@@ -340,6 +380,7 @@ export function createAgentBroker(authDb) {
         }
         preAuth = true;
         preUserId = check.userId;
+        prePaused = Boolean(check.paused);
       }
 
       const accept = crypto
@@ -369,9 +410,34 @@ export function createAgentBroker(authDb) {
         }
         addSocket(deviceId, client);
         authDb.markDeviceAuthenticated(deviceId, {});
+        const settings = authDb.readSettings();
+        client.sendJson({
+          type: "auth_ok",
+          device_id: deviceId,
+          paused: prePaused,
+          guardrails: {
+            max_ram_percent: Number(settings.default_max_ram || 85),
+            max_cpu_percent: Number(settings.default_max_cpu || 90),
+            default_timeout_sec: Number(settings.default_timeout_sec || 15),
+          },
+        });
+      } else {
+        client._authTimer = setTimeout(() => {
+          if (!client.authenticated && !client.closed) {
+            client.sendJson({ type: "auth_failed", message: "Authentication timeout." });
+            client.close(4008, "Authentication timeout");
+          }
+        }, authTimeoutMs);
+        client._authTimer.unref?.();
       }
 
       socket.on("data", (chunk) => {
+        if (client.closed) return;
+        if (client._buffer.length + chunk.length > MAX_WS_PAYLOAD_BYTES) {
+          client._buffer = Buffer.alloc(0);
+          client.close(1009, "Message too big");
+          return;
+        }
         client._buffer = Buffer.concat([client._buffer, chunk]);
         try {
           while (!client.closed) {
@@ -393,17 +459,35 @@ export function createAgentBroker(authDb) {
               continue;
             }
             if (frame.opcode === 0x1 || frame.opcode === 0x2) {
+              if (client._fragmentOpcode !== null) {
+                client._fragments = [];
+                client._fragmentBytes = 0;
+                client._fragmentOpcode = null;
+                client.close(1002, "Protocol error");
+                break;
+              }
               client._fragmentOpcode = frame.opcode;
               client._fragments = [frame.payload];
+              client._fragmentBytes = frame.payload.length;
             } else if (frame.opcode === 0x0 && client._fragmentOpcode !== null) {
               client._fragments.push(frame.payload);
+              client._fragmentBytes += frame.payload.length;
             } else {
               continue;
+            }
+
+            if (client._fragmentBytes > MAX_WS_PAYLOAD_BYTES) {
+              client._fragments = [];
+              client._fragmentBytes = 0;
+              client._fragmentOpcode = null;
+              client.close(1009, "Message too big");
+              break;
             }
 
             if (frame.fin) {
               const full = Buffer.concat(client._fragments);
               client._fragments = [];
+              client._fragmentBytes = 0;
               client._fragmentOpcode = null;
               handleAgentMessage(client, full.toString("utf8"));
             }

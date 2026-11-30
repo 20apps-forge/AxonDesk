@@ -1,5 +1,6 @@
 const ALLOWED_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
-const ALLOWED_HEADERS = "Content-Type, Authorization, X-Admin-Key, X-Requested-With, Mcp-Session-Id";
+const ALLOWED_HEADERS =
+  "Content-Type, Authorization, X-Admin-Key, X-API-Key, X-Requested-With, Mcp-Session-Id";
 const SESSION_COOKIE = "axondesk_session";
 
 async function sha256Bytes(value: string): Promise<Uint8Array> {
@@ -38,13 +39,21 @@ function getCorsOrigin(request: Request, env: HubEnv): string | null {
   return null;
 }
 
-function verifyCsrfRequest(request: Request, env: HubEnv): boolean {
+function verifyCsrfRequest(request: Request, env: HubEnv, pathname: string): boolean {
   const method = request.method.toUpperCase();
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     return true;
   }
+  // Server-to-server OAuth 2.0 discovery/registration/token exchange endpoints do not rely on session cookies
+  if (pathname === "/api/oauth/register" || pathname === "/api/oauth/token") {
+    return true;
+  }
   // Explicit machine / token headers are immune to browser cookie CSRF
-  if (request.headers.get("Authorization") || request.headers.get("X-Admin-Key")) {
+  if (
+    request.headers.get("Authorization") ||
+    request.headers.get("X-Admin-Key") ||
+    request.headers.get("X-API-Key")
+  ) {
     return true;
   }
   const origin = request.headers.get("Origin");
@@ -116,7 +125,7 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
   }
 
   try {
-    if (url.pathname.startsWith("/api/") && !verifyCsrfRequest(request, env)) {
+    if (url.pathname.startsWith("/api/") && !verifyCsrfRequest(request, env, url.pathname)) {
       const res = Response.json(
         { ok: false, message: "Cross-origin state mutation blocked." },
         { status: 403 }
@@ -125,7 +134,12 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
       return res;
     }
 
-    if (!env.HUB_DO && (url.pathname.startsWith("/api/") || url.pathname.startsWith("/mcp/") || url.pathname.startsWith("/ws/"))) {
+    if (
+      !env.HUB_DO &&
+      (url.pathname.startsWith("/api/") ||
+        url.pathname.startsWith("/mcp/") ||
+        url.pathname.startsWith("/ws/"))
+    ) {
       const res = Response.json(
         { ok: false, message: "HUB_DO Durable Object binding is not configured." },
         { status: 503 }
@@ -147,7 +161,13 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
       context.data.adminKeyValid = await constantTimeEqual(providedAdminKey, configuredAdminKey);
     }
 
-    if (sessionToken && env.HUB_DO) {
+    const needsWebSession =
+      url.pathname.startsWith("/api/") &&
+      url.pathname !== "/api/oauth/token" &&
+      url.pathname !== "/api/auth/setup-status" &&
+      url.pathname !== "/api/auth/public-status";
+
+    if (needsWebSession && sessionToken && env.HUB_DO) {
       const stub = env.HUB_DO.get(env.HUB_DO.idFromName("default"));
       const verifyRes = await stub.fetch("https://do/internal/auth/verify", {
         method: "POST",
@@ -190,42 +210,84 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
       }
     }
 
-    // Protect /mcp/hub (user unified MCP token) and /mcp/:deviceId (per-device token)
+    // Protect /mcp/hub (multi-auth), /mcp/c/:clientId/:secretSlug (no-auth isolated path), and /mcp/:deviceId (legacy per-device token)
     if (url.pathname.startsWith("/mcp/")) {
       const parts = url.pathname.split("/").filter(Boolean);
       const target = parts[1] ? decodeURIComponent(parts[1]) : "";
-      const token = (url.searchParams.get("token") || extractBearer(request)).trim();
       const stub = env.HUB_DO.get(env.HUB_DO.idFromName("default"));
 
       if (target === "hub") {
-        if (!token) {
-          const res = Response.json(
-            { ok: false, message: "Unified MCP hub token (?token= or Bearer) is required." },
-            { status: 401 }
-          );
-          applyCorsHeaders(res.headers, request, env);
-          return res;
-        }
-        const verifyRes = await stub.fetch("https://do/internal/verify-mcp-hub", {
+        const bearerToken = extractBearer(request);
+        const apiKey = (request.headers.get("X-API-Key") || "").trim();
+        const queryToken = (url.searchParams.get("token") || "").trim();
+
+        const verifyRes = await stub.fetch("https://do/internal/mcp/authenticate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token }),
+          body: JSON.stringify({ bearerToken, apiKey, queryToken }),
         });
         const verifyBody = (await verifyRes.json().catch(() => ({
           ok: false,
-          message: "Invalid unified MCP hub token.",
-        }))) as { ok?: boolean; userId?: string; message?: string };
+          message: "MCP authentication failed.",
+        }))) as {
+          ok?: boolean;
+          userId?: string;
+          clientName?: string;
+          authType?: string;
+          message?: string;
+        };
+
+        if (!verifyRes.ok || !verifyBody.ok || !verifyBody.userId) {
+          const status = verifyRes.status || 401;
+          const res = Response.json(
+            { ok: false, message: verifyBody.message || "MCP authentication required." },
+            { status }
+          );
+          if (status === 401) {
+            res.headers.set(
+              "WWW-Authenticate",
+              `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource"`
+            );
+          }
+          applyCorsHeaders(res.headers, request, env);
+          return res;
+        }
+        context.data.mcpHubUserId = verifyBody.userId;
+        context.data.mcpClientName = verifyBody.clientName;
+        context.data.mcpAuthType = verifyBody.authType;
+      } else if (target === "c") {
+        const clientId = parts[2] ? decodeURIComponent(parts[2]) : "";
+        const secretSlug = parts[3] ? decodeURIComponent(parts[3]) : "";
+
+        const verifyRes = await stub.fetch("https://do/internal/mcp/authenticate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clientId, secretSlug }),
+        });
+        const verifyBody = (await verifyRes.json().catch(() => ({
+          ok: false,
+          message: "Invalid No-Auth MCP client URL.",
+        }))) as {
+          ok?: boolean;
+          userId?: string;
+          clientName?: string;
+          authType?: string;
+          message?: string;
+        };
 
         if (!verifyRes.ok || !verifyBody.ok || !verifyBody.userId) {
           const res = Response.json(
-            { ok: false, message: verifyBody.message || "Invalid unified MCP hub token." },
+            { ok: false, message: verifyBody.message || "Invalid No-Auth MCP client URL." },
             { status: verifyRes.status || 401 }
           );
           applyCorsHeaders(res.headers, request, env);
           return res;
         }
         context.data.mcpHubUserId = verifyBody.userId;
+        context.data.mcpClientName = verifyBody.clientName;
+        context.data.mcpAuthType = verifyBody.authType;
       } else {
+        const token = (url.searchParams.get("token") || extractBearer(request)).trim();
         if (!target || !token) {
           const res = Response.json(
             { ok: false, message: "Device ID and device token (?token= or Bearer) are required." },
@@ -254,6 +316,12 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
     }
 
     const response = await next();
+    if (
+      response.status === 101 ||
+      Boolean((response as unknown as { webSocket?: unknown }).webSocket)
+    ) {
+      return response;
+    }
     const cloned = new Response(response.body, response);
     applyCorsHeaders(cloned.headers, request, env);
     return cloned;

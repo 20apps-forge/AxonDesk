@@ -15,9 +15,11 @@ import {
 import { createAgentBroker } from "./wsAgent.mjs";
 import { createAdminWorkspaceRoutes, createUserWorkspaceRoutes } from "./workspaceRoutes.mjs";
 import { createMcpRoutes } from "./mcpRoutes.mjs";
+import { createOAuthRoutes, createWellKnownRoutes } from "./oauthRoutes.mjs";
 
 const ALLOWED_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
-const ALLOWED_HEADERS = "Content-Type, Authorization, X-Admin-Key, X-Requested-With, Mcp-Session-Id";
+const ALLOWED_HEADERS =
+  "Content-Type, Authorization, X-Admin-Key, X-API-Key, X-Requested-With, Mcp-Session-Id";
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -77,10 +79,23 @@ export function createProductionApp({
     }
   });
 
-  // CSRF guard on all /api/* state-changing methods
+  // CSRF guard on all /api/* state-changing methods (exempt OAuth server-to-server endpoints;
+  // /api/oauth/authorize enforces its own double-submit CSRF cookie+field and still blocks mismatched Origins)
   app.use("/api/*", async (c, next) => {
-    if (c.req.method !== "GET" && c.req.method !== "HEAD" && c.req.method !== "OPTIONS") {
-      if (!verifySameOriginOrHeader(c, getAllowedOrigins())) {
+    const p = c.req.path;
+    if (
+      p !== "/api/oauth/register" &&
+      p !== "/api/oauth/token" &&
+      c.req.method !== "GET" &&
+      c.req.method !== "HEAD" &&
+      c.req.method !== "OPTIONS"
+    ) {
+      if (p === "/api/oauth/authorize") {
+        const origin = c.req.header("origin");
+        if (origin && !getAllowedOrigin(c, getAllowedOrigins())) {
+          return c.json({ ok: false, message: "Cross-origin state mutation blocked." }, 403);
+        }
+      } else if (!verifySameOriginOrHeader(c, getAllowedOrigins())) {
         return c.json({ ok: false, message: "Cross-origin state mutation blocked." }, 403);
       }
     }
@@ -98,7 +113,9 @@ export function createProductionApp({
     const user = token ? authDb.verifySession(token) : null;
     const configuredKey = String(getAdminKey() || "").trim();
     const providedKey = (c.req.header("x-admin-key") || "").trim() || extractBearer(c);
-    const adminKeyValid = Boolean(configuredKey && providedKey && safeEqualText(providedKey, configuredKey));
+    const adminKeyValid = Boolean(
+      configuredKey && providedKey && safeEqualText(providedKey, configuredKey)
+    );
 
     c.set("sessionToken", token || "");
     c.set("sessionUser", user);
@@ -119,20 +136,37 @@ export function createProductionApp({
     if (p.startsWith("/mcp/")) {
       const parts = p.split("/").filter(Boolean);
       const target = parts[1] ? decodeURIComponent(parts[1]) : "";
-      const devToken = (c.req.query("token") || extractBearer(c)).trim();
       if (target === "hub") {
-        if (!devToken) {
-          return c.json(
-            { ok: false, message: "Unified MCP hub token (?token= or Bearer) is required." },
-            401
-          );
+        const bearerToken = extractBearer(c);
+        const apiKey = (c.req.header("x-api-key") || "").trim();
+        const queryToken = (c.req.query("token") || "").trim();
+        const check = authDb.authenticateMcpRequest({ bearerToken, apiKey, queryToken });
+        if (!check.ok) {
+          const status = check.status || 401;
+          if (status === 401) {
+            const origin = new URL(c.req.url).origin;
+            c.header(
+              "WWW-Authenticate",
+              `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`
+            );
+          }
+          return c.json({ ok: false, message: check.message }, status);
         }
-        const check = authDb.verifyMcpHubToken(devToken);
+        c.set("mcpHubUserId", check.userId);
+        c.set("mcpClientName", check.clientName);
+        c.set("mcpAuthType", check.authType);
+      } else if (target === "c") {
+        const clientId = parts[2] ? decodeURIComponent(parts[2]) : "";
+        const secretSlug = parts[3] ? decodeURIComponent(parts[3]) : "";
+        const check = authDb.authenticateMcpRequest({ clientId, secretSlug });
         if (!check.ok) {
           return c.json({ ok: false, message: check.message }, check.status || 401);
         }
         c.set("mcpHubUserId", check.userId);
+        c.set("mcpClientName", check.clientName);
+        c.set("mcpAuthType", check.authType);
       } else {
+        const devToken = (c.req.query("token") || extractBearer(c)).trim();
         if (!target || !devToken) {
           return c.json(
             { ok: false, message: "Device ID and device token (?token= or Bearer) are required." },
@@ -149,7 +183,16 @@ export function createProductionApp({
     return next();
   });
 
-  app.route("/api/auth", createAuthRoutes(authDb, { hasLiveSocket: (id) => broker.hasLiveSocket(id) }));
+  app.route("/.well-known", createWellKnownRoutes());
+  app.route("/api/oauth", createOAuthRoutes(authDb));
+  app.route(
+    "/api/auth",
+    createAuthRoutes(authDb, {
+      hasLiveSocket: (id) => broker.hasLiveSocket(id),
+      getAllowedOrigins,
+      skipCsrfGuard: true,
+    })
+  );
   app.route("/api/users", createUserWorkspaceRoutes(authDb, broker));
   app.route("/api/admin", createAdminWorkspaceRoutes(authDb, broker));
   app.route("/mcp", createMcpRoutes(authDb, broker));
@@ -172,6 +215,10 @@ export function createProductionApp({
   });
 
   app.all("/mcp/*", (c) => {
+    return c.json({ ok: false, message: "Not found." }, 404);
+  });
+
+  app.all("/.well-known/*", (c) => {
     return c.json({ ok: false, message: "Not found." }, 404);
   });
 

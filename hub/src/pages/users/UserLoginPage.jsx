@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link, useLocation, useNavigate } from "../../router/AppRouter";
 import { useAuth } from "../../lib/auth";
+import { sanitizePostLoginRedirect } from "../../lib/mcpClients";
 import { Badge, Button, Card, Form, Icon, Input, Text } from "../../components/ui";
 import { toast } from "../../lib/toast";
 
@@ -33,6 +34,19 @@ export function UserLoginPage() {
       const res = await loginUser(creds);
       if (res?.ok) {
         toast.success(res.message || "Signed in.");
+        const nextRaw =
+          typeof window !== "undefined"
+            ? new URLSearchParams(window.location.search).get("next")
+            : null;
+        const safeNext = sanitizePostLoginRedirect(nextRaw);
+        if (safeNext) {
+          if (safeNext.startsWith("/api/oauth/authorize")) {
+            window.location.assign(safeNext);
+            return;
+          }
+          navigate(safeNext, { replace: true });
+          return;
+        }
         if (pathname === "/users/login") {
           navigate("/users/dashboard", { replace: true });
         }

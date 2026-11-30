@@ -4,6 +4,10 @@
  */
 
 import { validateDeviceNickname } from "./deviceNickname.js";
+import {
+  buildClientEndpointUrl,
+  validateMcpClientInput,
+} from "./mcpClients.js";
 
 const STORE_KEY = "axondesk.dev.workspace.v1";
 const SESSION_KEY = "axondesk.dev.session.v1";
@@ -92,6 +96,34 @@ function createSeedState() {
         duration_ms: 42,
         message: "Telemetry synced.",
         output: "Windows 11 Pro | CPU 14.2% | RAM 42.5%",
+      },
+    ],
+    mcp_clients: [
+      {
+        id: "cli_demo01",
+        user_id: "demo-user-1",
+        name: "ChatGPT Connector",
+        auth_mode: "no_auth",
+        auth_type: "none",
+        secret_prefix: "axn_9f42",
+        oauth_client_id: null,
+        redirect_uris: [],
+        status: "active",
+        last_used_at: now,
+        created_at: "2026-11-30T00:00:00.000Z",
+      },
+      {
+        id: "cli_demo02",
+        user_id: "demo-user-1",
+        name: "Claude Desktop",
+        auth_mode: "auth",
+        auth_type: "bearer",
+        secret_prefix: "axb_7c1e",
+        oauth_client_id: null,
+        redirect_uris: [],
+        status: "active",
+        last_used_at: null,
+        created_at: "2026-11-30T00:00:00.000Z",
       },
     ],
     settings: {
@@ -367,6 +399,168 @@ export const demoWorkspace = {
       mcp_url: buildDemoMcpUrl(user.mcp_token),
       path: `/mcp/hub?token=${encodeURIComponent(user.mcp_token)}`,
       message: "Unified MCP hub token rotated (Demo).",
+    };
+  },
+
+  async userListMcpClients() {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, message: "User authentication required.", clients: [] };
+    if (!Array.isArray(state.mcp_clients)) {
+      state.mcp_clients = [];
+      writeState(state);
+    }
+    const clients = state.mcp_clients.filter((c) => c.user_id === user.id);
+    return { ok: true, message: `${clients.length} MCP client(s) loaded.`, clients };
+  },
+
+  async userCreateMcpClient(payload = {}) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, status: 401, message: "User authentication required." };
+    if (!Array.isArray(state.mcp_clients)) state.mcp_clients = [];
+
+    const validated = validateMcpClientInput(payload);
+    if (!validated.ok) {
+      return { ok: false, status: 400, message: validated.message };
+    }
+    const { name, authMode, authType, redirectUris } = validated.data;
+    const rand = () =>
+      `${Math.random().toString(16).slice(2, 10)}${Math.random().toString(16).slice(2, 10)}`;
+    const prefix =
+      authMode === "no_auth"
+        ? "axn_"
+        : authType === "oauth2"
+          ? "axs_"
+          : authType === "api_key"
+            ? "axk_"
+            : authType === "query_token"
+              ? "axq_"
+              : "axb_";
+    const rawSecret = `${prefix}${rand()}${rand()}`;
+    const id = `cli_${Math.random().toString(16).slice(2, 10)}`;
+    const oauthClientId = authType === "oauth2" ? `axc_${rand()}` : null;
+    const client = {
+      id,
+      user_id: user.id,
+      name,
+      auth_mode: authMode,
+      auth_type: authType,
+      secret_prefix: rawSecret.slice(0, 8),
+      oauth_client_id: oauthClientId,
+      redirect_uris: redirectUris,
+      status: "active",
+      last_used_at: null,
+      created_at: new Date().toISOString(),
+    };
+    state.mcp_clients.unshift(client);
+    writeState(state);
+    const origin =
+      typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+    const endpointUrl = buildClientEndpointUrl({
+      origin,
+      clientId: client.id,
+      authMode: client.auth_mode,
+      authType: client.auth_type,
+      rawSecret,
+    });
+    return {
+      ok: true,
+      status: 201,
+      message: `MCP client "${name}" created.`,
+      client,
+      rawSecret,
+      endpointUrl,
+    };
+  },
+
+  async userUpdateMcpClient(clientId, patch = {}) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, status: 401, message: "User authentication required." };
+    if (!Array.isArray(state.mcp_clients)) state.mcp_clients = [];
+    const client = state.mcp_clients.find((c) => c.id === clientId && c.user_id === user.id);
+    if (!client) return { ok: false, status: 404, message: `MCP client '${clientId}' not found.` };
+
+    if (patch.name !== undefined) {
+      const cleanName = String(patch.name || "").trim();
+      if (cleanName.length < 2 || cleanName.length > 64) {
+        return { ok: false, status: 400, message: "Client name must be between 2 and 64 characters." };
+      }
+      client.name = cleanName;
+    }
+    const nextStatus =
+      patch.status === "active" || patch.status === "revoked"
+        ? patch.status
+        : client.status === "active"
+          ? "revoked"
+          : "active";
+    client.status = nextStatus;
+    writeState(state);
+    return {
+      ok: true,
+      message:
+        nextStatus === "revoked"
+          ? `MCP client "${client.name}" revoked.`
+          : `MCP client "${client.name}" enabled.`,
+      client: { ...client },
+    };
+  },
+
+  async userRotateMcpClient(clientId) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, status: 401, message: "User authentication required." };
+    if (!Array.isArray(state.mcp_clients)) state.mcp_clients = [];
+    const client = state.mcp_clients.find((c) => c.id === clientId && c.user_id === user.id);
+    if (!client) return { ok: false, status: 404, message: `MCP client '${clientId}' not found.` };
+
+    const rand = () =>
+      `${Math.random().toString(16).slice(2, 10)}${Math.random().toString(16).slice(2, 10)}`;
+    const prefix =
+      client.auth_mode === "no_auth"
+        ? "axn_"
+        : client.auth_type === "oauth2"
+          ? "axs_"
+          : client.auth_type === "api_key"
+            ? "axk_"
+            : client.auth_type === "query_token"
+              ? "axq_"
+              : "axb_";
+    const rawSecret = `${prefix}${rand()}${rand()}`;
+    client.secret_prefix = rawSecret.slice(0, 8);
+    client.status = "active";
+    writeState(state);
+    const origin =
+      typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+    const endpointUrl = buildClientEndpointUrl({
+      origin,
+      clientId: client.id,
+      authMode: client.auth_mode,
+      authType: client.auth_type,
+      rawSecret,
+    });
+    return {
+      ok: true,
+      message: `Secret rotated for "${client.name}".`,
+      client: { ...client },
+      rawSecret,
+      endpointUrl,
+    };
+  },
+
+  async userDeleteMcpClient(clientId) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    if (!user) return { ok: false, status: 401, message: "User authentication required." };
+    if (!Array.isArray(state.mcp_clients)) state.mcp_clients = [];
+    const idx = state.mcp_clients.findIndex((c) => c.id === clientId && c.user_id === user.id);
+    if (idx === -1) return { ok: false, status: 404, message: `MCP client '${clientId}' not found.` };
+    const [removed] = state.mcp_clients.splice(idx, 1);
+    writeState(state);
+    return {
+      ok: true,
+      message: `MCP client "${removed.name}" deleted.`,
     };
   },
 

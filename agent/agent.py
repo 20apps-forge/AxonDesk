@@ -112,6 +112,9 @@ class AxonAgent:
         self.paused = False
         self.stopping = False
         self._ws = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._sleep_task: asyncio.Task | None = None
+        self._backoff = BACKOFF_INITIAL_SEC
         self._send_lock: asyncio.Lock | None = None
         self._active_tasks: set[asyncio.Task] = set()
         self.tray = AgentTray(
@@ -131,12 +134,40 @@ class AxonAgent:
 
     def request_stop(self) -> None:
         self.stopping = True
-        if self._ws is not None:
+
+        def _stop_on_loop(target_loop: asyncio.AbstractEventLoop) -> None:
+            ws = self._ws
+            if ws is not None:
+                target_loop.create_task(ws.close())
+            sleep_task = self._sleep_task
+            if sleep_task is not None and not sleep_task.done():
+                sleep_task.cancel()
+
+        loop = self._loop
+        if loop is not None and loop.is_running():
             try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(self._ws.close())
+                loop.call_soon_threadsafe(_stop_on_loop, loop)
+                return
             except RuntimeError:
                 pass
+
+        try:
+            running = asyncio.get_running_loop()
+            _stop_on_loop(running)
+        except RuntimeError:
+            pass
+
+    async def _sleep_backoff(self, delay: float) -> None:
+        sleep_task = asyncio.create_task(asyncio.sleep(delay))
+        self._sleep_task = sleep_task
+        try:
+            await sleep_task
+        except asyncio.CancelledError:
+            if not self.stopping:
+                raise
+        finally:
+            if self._sleep_task is sleep_task:
+                self._sleep_task = None
 
     def current_agent_state(self) -> str:
         if self.paused:
@@ -183,6 +214,7 @@ class AxonAgent:
         mtype = str(msg.get("type") or "")
 
         if mtype == "auth_ok":
+            self._backoff = BACKOFF_INITIAL_SEC
             if "paused" in msg:
                 self.set_paused(bool(msg["paused"]))
             else:
@@ -300,19 +332,23 @@ class AxonAgent:
                 self.config_path,
             )
 
+        self._loop = asyncio.get_running_loop()
         self.tray.start()
-        backoff = BACKOFF_INITIAL_SEC
+        self._backoff = BACKOFF_INITIAL_SEC
         self._send_lock = asyncio.Lock()
 
         try:
             while not self.stopping:
                 ws_url = self.build_ws_url()
                 self.tray.set_status("paused" if self.paused else "reconnecting")
+                clean_close_info: str | None = None
                 try:
                     log.info("Connecting to %s", self.cfg.get("hub_ws_url"))
                     async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
                         self._ws = ws
-                        backoff = BACKOFF_INITIAL_SEC
+                        if self.stopping:
+                            self._ws = None
+                            break
                         await self._send_json(ws, self.build_auth_payload())
                         self.tray.set_status("paused" if self.paused else "connected")
 
@@ -348,18 +384,39 @@ class AxonAgent:
                             except asyncio.CancelledError:
                                 pass
                             self._ws = None
+                        close_code = getattr(ws, "close_code", None)
+                        close_reason = getattr(ws, "close_reason", None)
+                        clean_close_info = (
+                            f"code={close_code} reason={close_reason or 'normal'}"
+                            if close_code is not None
+                            else "closed cleanly"
+                        )
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:  # noqa: BLE001
                     if self.stopping:
                         break
-                    self.tray.set_status("reconnecting")
-                    log.warning("WebSocket disconnected (%s); reconnecting in %ss", exc, backoff)
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2, BACKOFF_MAX_SEC)
+                    self.tray.set_status("paused" if self.paused else "reconnecting")
+                    log.warning("WebSocket disconnected (%s); reconnecting in %ss", exc, self._backoff)
+                    await self._sleep_backoff(self._backoff)
+                    self._backoff = min(self._backoff * 2, BACKOFF_MAX_SEC)
+                    continue
+
+                if self.stopping:
+                    break
+                self.tray.set_status("paused" if self.paused else "reconnecting")
+                log.warning(
+                    "WebSocket closed (%s); reconnecting in %ss",
+                    clean_close_info or "closed cleanly",
+                    self._backoff,
+                )
+                await self._sleep_backoff(self._backoff)
+                self._backoff = min(self._backoff * 2, BACKOFF_MAX_SEC)
         finally:
+            self._sleep_task = None
             for task in list(self._active_tasks):
                 task.cancel()
+            self._loop = None
             self.tray.stop()
 
 

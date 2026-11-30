@@ -108,6 +108,41 @@ export const api = {
     return requestJson("/api/users/mcp-hub/rotate", { method: "POST" });
   },
 
+  async listMcpClients() {
+    if (import.meta.env.DEV) return (await loadDemo()).userListMcpClients();
+    return requestJson("/api/users/mcp-clients", { method: "GET" });
+  },
+
+  async createMcpClient(payload) {
+    if (import.meta.env.DEV) return (await loadDemo()).userCreateMcpClient(payload);
+    return requestJson("/api/users/mcp-clients", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateMcpClient(clientId, patch) {
+    if (import.meta.env.DEV) return (await loadDemo()).userUpdateMcpClient(clientId, patch);
+    return requestJson(`/api/users/mcp-clients/${encodeURIComponent(clientId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async rotateMcpClient(clientId) {
+    if (import.meta.env.DEV) return (await loadDemo()).userRotateMcpClient(clientId);
+    return requestJson(`/api/users/mcp-clients/${encodeURIComponent(clientId)}/rotate`, {
+      method: "POST",
+    });
+  },
+
+  async deleteMcpClient(clientId) {
+    if (import.meta.env.DEV) return (await loadDemo()).userDeleteMcpClient(clientId);
+    return requestJson(`/api/users/mcp-clients/${encodeURIComponent(clientId)}`, {
+      method: "DELETE",
+    });
+  },
+
   async rotateDeviceToken(deviceId) {
     if (import.meta.env.DEV) return (await loadDemo()).userRotateDeviceToken(deviceId);
     return requestJson(`/api/users/devices/${encodeURIComponent(deviceId)}/rotate-token`, {

@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -26,7 +27,7 @@ _spec.loader.exec_module(agent_mod)
 
 import guardrails
 from guardrails import MAX_OUTPUT_BYTES, MAX_READ_BYTES, MAX_READ_LINES, HardwareGuardrails, truncate_output
-from tools import ToolExecutor
+from tools import MAX_TOTAL_DIR_ENTRIES, MAX_TRANSFER_BYTES, MAX_WRITE_BYTES, ToolExecutor
 
 
 def _fake_psutil(cpu_pct: float, ram_pct: float, used_mb: float = 4096, total_mb: float = 16384):
@@ -442,6 +443,247 @@ class ToolsAndProtocolTests(unittest.TestCase):
         })
         self.assertFalse(err_ack["ok"])
         self.assertIn("Target path is an existing file", err_ack["error"])
+
+    def test_clean_close_exponential_backoff_and_auth_ok_reset(self) -> None:
+        ag = agent_mod.AxonAgent(self.cfg, config_path=self.root / "config.json")
+        sleep_calls: list[float] = []
+        attempt = {"count": 0}
+
+        class FakeCleanCloseWs:
+            def __init__(self, messages: list[dict], close_code: int = 1000) -> None:
+                self._messages = [json.dumps(m) for m in messages]
+                self.close_code = close_code
+                self.close_reason = "Server closed cleanly"
+                self.closed = False
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send(self, _raw: str) -> None:
+                return None
+
+            async def close(self) -> None:
+                self.closed = True
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> str:
+                if not self._messages:
+                    raise StopAsyncIteration
+                return self._messages.pop(0)
+
+        def fake_connect(_url: str, **_kwargs):
+            attempt["count"] += 1
+            if attempt["count"] == 1:
+                # Rejected auth -> clean close; backoff must NOT reset and must sleep 1s
+                return FakeCleanCloseWs([{"type": "auth_failed", "message": "Invalid token"}], close_code=4001)
+            if attempt["count"] == 2:
+                # Clean close without auth_ok -> backoff escalates to 2s
+                return FakeCleanCloseWs([], close_code=1000)
+            # 3rd attempt gets auth_ok (resets backoff to 1s) then closes cleanly -> sleeps 1s and stops
+            return FakeCleanCloseWs([{"type": "auth_ok", "device_id": "pc-test"}], close_code=1000)
+
+        async def fake_sleep(delay: float) -> None:
+            # Ignore heartbeat loop sleeps (25s); record reconnect backoff sleeps
+            if delay >= agent_mod.HEARTBEAT_INTERVAL_SEC:
+                await asyncio.sleep(0.05)
+                return
+            sleep_calls.append(delay)
+            if len(sleep_calls) >= 3:
+                ag.stopping = True
+
+        fake_websockets = SimpleNamespace(connect=fake_connect)
+        with patch.object(agent_mod, "websockets", fake_websockets), patch.object(
+            agent_mod.asyncio, "sleep", fake_sleep
+        ):
+            asyncio.run(ag.run())
+
+        self.assertEqual(sleep_calls, [1, 2, 1])
+
+    def test_request_stop_from_background_thread_closes_ws_and_exits(self) -> None:
+        ag = agent_mod.AxonAgent(self.cfg, config_path=self.root / "config.json")
+        connected_evt = threading.Event()
+        ws_closed = {"count": 0}
+
+        class BlockingWs:
+            def __init__(self) -> None:
+                self._closed_evt = asyncio.Event()
+                self.close_code = 1000
+                self.close_reason = "client quit"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            async def send(self, _raw: str) -> None:
+                connected_evt.set()
+
+            async def close(self) -> None:
+                ws_closed["count"] += 1
+                self._closed_evt.set()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> str:
+                await self._closed_evt.wait()
+                raise StopAsyncIteration
+
+        def fake_connect(_url: str, **_kwargs):
+            return BlockingWs()
+
+        def tray_thread_quit() -> None:
+            connected_evt.wait(timeout=3.0)
+            ag.request_stop()
+
+        thread = threading.Thread(target=tray_thread_quit, daemon=True)
+        thread.start()
+
+        started = time.monotonic()
+        fake_websockets = SimpleNamespace(connect=fake_connect)
+        with patch.object(agent_mod, "websockets", fake_websockets):
+            asyncio.run(ag.run())
+        elapsed = time.monotonic() - started
+        thread.join(timeout=2.0)
+
+        self.assertTrue(ag.stopping)
+        self.assertGreaterEqual(ws_closed["count"], 1)
+        self.assertLess(elapsed, 3.0)
+
+        # Also verify background-thread Quit interrupts a long reconnect backoff sleep immediately
+        ag2 = agent_mod.AxonAgent(self.cfg, config_path=self.root / "config.json")
+        ag2._backoff = 30
+        failed_evt = threading.Event()
+
+        def failing_connect(_url: str, **_kwargs):
+            failed_evt.set()
+            raise OSError("hub unreachable")
+
+        def tray_quit_during_backoff() -> None:
+            failed_evt.wait(timeout=2.0)
+            time.sleep(0.05)
+            ag2.request_stop()
+
+        t2 = threading.Thread(target=tray_quit_during_backoff, daemon=True)
+        t2.start()
+        t2_start = time.monotonic()
+        with patch.object(agent_mod, "websockets", SimpleNamespace(connect=failing_connect)):
+            asyncio.run(ag2.run())
+        t2_elapsed = time.monotonic() - t2_start
+        t2.join(timeout=2.0)
+
+        self.assertTrue(ag2.stopping)
+        self.assertLess(t2_elapsed, 2.0)
+
+    def test_write_file_circuit_breaker_and_payload_size_cap(self) -> None:
+        gr_strict = HardwareGuardrails({**self.cfg, "max_ram_percent": 85.0, "max_cpu_percent": 90.0})
+        tools_strict = ToolExecutor(self.cfg, gr_strict)
+        target = self.root / "blocked.txt"
+
+        # High RAM triggers CircuitBreaker before writing
+        with patch.object(guardrails, "psutil", _fake_psutil(cpu_pct=15.0, ram_pct=91.0)):
+            res = tools_strict.write_file({"path": str(target), "content": "hello"})
+        self.assertFalse(res["ok"])
+        self.assertIn("CircuitBreakerTriggered:", res["error"])
+        self.assertFalse(target.exists())
+
+        # Oversized text payload (> MAX_WRITE_BYTES) is rejected cleanly via handle_tool_request
+        with patch.object(guardrails, "psutil", _fake_psutil(cpu_pct=10.0, ram_pct=20.0)):
+            big_text = "A" * (MAX_WRITE_BYTES + 1)
+            tool_resp = asyncio.run(
+                tools_strict.handle_tool_request(
+                    {
+                        "request_id": "w-big-text",
+                        "tool": "write_file",
+                        "args": {"path": str(target), "content": big_text},
+                    }
+                )
+            )
+            self.assertFalse(tool_resp["ok"])
+            self.assertIn("WritePayloadTooLarge:", tool_resp["error"])
+            self.assertFalse(target.exists())
+
+            # Oversized base64 payload (> MAX_WRITE_BYTES) is rejected cleanly
+            big_b64 = base64.b64encode(b"B" * (MAX_WRITE_BYTES + 1)).decode("ascii")
+            b64_resp = asyncio.run(
+                tools_strict.handle_tool_request(
+                    {
+                        "request_id": "w-big-b64",
+                        "tool": "write_file",
+                        "args": {"path": str(target), "content_base64": big_b64},
+                    }
+                )
+            )
+            self.assertFalse(b64_resp["ok"])
+            self.assertIn("WritePayloadTooLarge:", b64_resp["error"])
+            self.assertFalse(target.exists())
+
+    def test_list_directory_global_recursive_entry_cap(self) -> None:
+        # 7 subdirs x 90 files = 637 total entries (> MAX_TOTAL_DIR_ENTRIES=500)
+        for d_idx in range(7):
+            sub = self.root / f"dir_{d_idx:02d}"
+            sub.mkdir()
+            for f_idx in range(90):
+                (sub / f"f_{f_idx:03d}.txt").write_text("x", encoding="utf-8")
+
+        listed = self.tools.list_directory({"path": str(self.root), "depth": 2})
+        self.assertTrue(listed["ok"])
+        self.assertEqual(len(listed["result"]["entries"]), MAX_TOTAL_DIR_ENTRIES)
+        self.assertTrue(listed["result"]["truncated"])
+
+    def test_file_chunk_rejects_empty_id_missing_chunks_and_oversized_transfer(self) -> None:
+        dest = self.root / "bad_upload.bin"
+
+        # Empty transfer_id rejected
+        empty_ack = self.tools.handle_file_chunk({
+            "type": "file_chunk",
+            "transfer_id": "   ",
+            "seq": 0,
+            "total": 1,
+            "name": "bad_upload.bin",
+            "remote_path": str(dest),
+            "data": base64.b64encode(b"ok").decode("ascii"),
+        })
+        self.assertFalse(empty_ack["ok"])
+        self.assertIn("Missing transfer_id", empty_ack["error"])
+        self.assertFalse(dest.exists())
+
+        # Missing intermediate chunk (seq=1 arrives without seq=0) rejected
+        incomplete_ack = self.tools.handle_file_chunk({
+            "type": "file_chunk",
+            "transfer_id": "inc-1",
+            "seq": 1,
+            "total": 2,
+            "name": "bad_upload.bin",
+            "remote_path": str(dest),
+            "data": base64.b64encode(b"second-half").decode("ascii"),
+        })
+        self.assertFalse(incomplete_ack["ok"])
+        self.assertIn("Incomplete file transfer", incomplete_ack["error"])
+        self.assertNotIn("inc-1", self.tools._transfers)
+        self.assertFalse(dest.exists())
+
+        # Oversized transfer (> MAX_TRANSFER_BYTES) rejected before writing
+        oversized_b64 = base64.b64encode(b"Z" * (MAX_TRANSFER_BYTES + 16)).decode("ascii")
+        big_ack = self.tools.handle_file_chunk({
+            "type": "file_chunk",
+            "transfer_id": "big-1",
+            "seq": 0,
+            "total": 1,
+            "name": "bad_upload.bin",
+            "remote_path": str(dest),
+            "data": oversized_b64,
+        })
+        self.assertFalse(big_ack["ok"])
+        self.assertIn("exceeds maximum allowed size", big_ack["error"])
+        self.assertNotIn("big-1", self.tools._transfers)
+        self.assertFalse(dest.exists())
 
 
 if __name__ == "__main__":

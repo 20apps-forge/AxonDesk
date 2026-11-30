@@ -110,12 +110,11 @@ function summarizeHubDevice(d) {
 export function createMcpRoutes(authDb, broker) {
   const router = new Hono();
 
-  // Unified Multi-Device MCP Endpoint (/mcp/hub)
-  router.all("/hub", async (c) => {
+  const handleHubMcp = async (c) => {
     const userId = String(c.get("mcpHubUserId") || "").trim();
     if (!userId) {
       return c.json(
-        { ok: false, message: "Unified MCP hub token (?token= or Bearer) is required." },
+        { ok: false, message: "MCP authentication required (Bearer, X-API-Key, or ?token=)." },
         401
       );
     }
@@ -183,7 +182,8 @@ export function createMcpRoutes(authDb, broker) {
     if (method === "tools/call") {
       const params = rpc.params && typeof rpc.params === "object" ? rpc.params : {};
       const toolName = String(params.name || "");
-      const args = params.arguments && typeof params.arguments === "object" ? { ...params.arguments } : {};
+      const args =
+        params.arguments && typeof params.arguments === "object" ? { ...params.arguments } : {};
 
       if (toolName === "list_devices") {
         const devices = fetchDevices();
@@ -265,7 +265,13 @@ export function createMcpRoutes(authDb, broker) {
       id,
       error: { code: -32601, message: `Method not found: ${method}` },
     });
-  });
+  };
+
+  // Unified Multi-Device MCP Endpoint (/mcp/hub)
+  router.all("/hub", handleHubMcp);
+
+  // Isolated No-Auth MCP Endpoint (/mcp/c/:clientId/:secretSlug)
+  router.all("/c/:clientId/:secretSlug", handleHubMcp);
 
   // Per-Device MCP Endpoint (/mcp/:deviceId — preserved intact)
   router.all("/:deviceId", async (c) => {

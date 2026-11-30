@@ -53,7 +53,7 @@ const CAPABILITIES = [
     id: "multi",
     icon: "devices",
     title: "Multi-Device Edge Hub",
-    desc: "Connect Home PC, Office PC, and Windows Servers under one /users/ workspace with isolated per-device MCP tokens.",
+    desc: "Connect Home PC, Office PC, and Windows Servers under one /users/ workspace with nickname-routed /mcp/hub and per-device tokens.",
   },
   {
     id: "files",
@@ -110,7 +110,7 @@ export function PublicHome({ status, host = "hub.yourdomain.com" }) {
     {
       num: "03",
       title: "Connect AI Client",
-      desc: `Copy https://${host}/mcp/<deviceId>?token=<token> into ChatGPT or Claude and start working.`,
+      desc: `Copy https://${host}/mcp/hub (Bearer, OAuth 2.0, or No-Auth from /users/mcp-settings) into ChatGPT or Claude and start working.`,
     },
   ];
 
@@ -216,7 +216,7 @@ export function PublicHome({ status, host = "hub.yourdomain.com" }) {
       <section id="features" className="landing-section">
         <div className="landing-section__head">
           <Text as="h2" variant="h2">Core Capabilities</Text>
-          <Badge tone="primary">6 Built-In MCP Tools</Badge>
+          <Badge tone="primary">7 Built-In MCP Tools</Badge>
         </div>
         <div className="landing-features">
           {CAPABILITIES.map((item) => (

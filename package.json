@@ -9,7 +9,10 @@
     "build": "npm --prefix hub run build",
     "preview": "npm --prefix hub run preview",
     "start": "NODE_ENV=production node server/index.mjs",
-    "test": "npx --yes tsx --test hub/src/auth/authLogic.test.ts && node --test server/authLogic.test.mjs"
+    "typecheck": "npm --prefix hub run typecheck",
+    "lint": "npm --prefix hub run typecheck && node --check server/index.mjs server/authDb.mjs server/authRoutes.mjs server/workspaceRoutes.mjs server/mcpRoutes.mjs server/oauthRoutes.mjs server/wsAgent.mjs",
+    "test": "npx --yes tsx --test hub/src/auth/authLogic.test.ts hub/src/lib/routingLogic.test.ts && node --test server/authLogic.test.mjs hub/src/lib/apiHelpers.test.mjs hub/src/lib/demoWorkspace.test.mjs hub/src/lib/deviceNickname.test.mjs hub/src/lib/mcpClients.test.mjs",
+    "test:agent": "python3 -m unittest agent/test_agent.py -v"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",

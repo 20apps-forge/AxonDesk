@@ -6,6 +6,12 @@ import {
   resolveUserDevice as resolveDeviceFromList,
   validateDeviceNickname,
 } from "../hub/src/lib/deviceNickname.js";
+import {
+  buildClientEndpointUrl,
+  isValidOAuthRedirectUri,
+  parseRedirectUris,
+  validateMcpClientInput,
+} from "../hub/src/lib/mcpClients.js";
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const HEARTBEAT_STALE_MS = 30_000;
@@ -207,6 +213,11 @@ export function createAuthDb({
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA foreign_keys = ON;");
 
+  let onDevicesRevoked = null;
+  function setOnDevicesRevoked(fn) {
+    onDevicesRevoked = typeof fn === "function" ? fn : null;
+  }
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
@@ -280,6 +291,40 @@ export function createAuthDb({
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS mcp_clients (
+      id              TEXT PRIMARY KEY,
+      user_id         TEXT NOT NULL,
+      name            TEXT NOT NULL,
+      auth_mode       TEXT NOT NULL CHECK (auth_mode IN ('no_auth', 'auth')),
+      auth_type       TEXT NOT NULL CHECK (auth_type IN ('none', 'bearer', 'oauth2', 'api_key', 'query_token')),
+      secret_hash     TEXT NOT NULL,
+      secret_prefix   TEXT NOT NULL,
+      oauth_client_id TEXT UNIQUE,
+      redirect_uris   TEXT,
+      status          TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+      last_used_at    TEXT,
+      created_at      TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_mcp_clients_user_id ON mcp_clients(user_id);
+    CREATE INDEX IF NOT EXISTS idx_mcp_clients_secret_hash ON mcp_clients(secret_hash);
+    CREATE INDEX IF NOT EXISTS idx_mcp_clients_oauth_client_id ON mcp_clients(oauth_client_id);
+
+    CREATE TABLE IF NOT EXISTS oauth_tokens (
+      code_or_token_hash    TEXT PRIMARY KEY,
+      kind                  TEXT NOT NULL CHECK (kind IN ('auth_code', 'access_token', 'refresh_token')),
+      client_id             TEXT NOT NULL,
+      user_id               TEXT NOT NULL,
+      code_challenge        TEXT,
+      code_challenge_method TEXT,
+      redirect_uri          TEXT,
+      expires_at            INTEGER NOT NULL,
+      created_at            TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client_id ON oauth_tokens(client_id);
+    CREATE INDEX IF NOT EXISTS idx_oauth_tokens_expires_at ON oauth_tokens(expires_at);
 
     INSERT OR IGNORE INTO system_settings (key, value) VALUES ('setup_completed', 'false');
     INSERT OR IGNORE INTO system_settings (key, value) VALUES ('registration_enabled', 'true');
@@ -867,6 +912,14 @@ export function createAuthDb({
 
     if (!nextActive) {
       db.prepare("DELETE FROM sessions WHERE user_id = ?").run(targetId);
+      db.prepare("DELETE FROM oauth_tokens WHERE user_id = ?").run(targetId);
+      const owned = db
+        .prepare("SELECT id FROM devices WHERE user_id = ?")
+        .all(targetId)
+        .map((r) => r.id);
+      if (owned.length > 0) {
+        onDevicesRevoked?.(owned, "User suspended by administrator");
+      }
     }
 
     const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(targetId);
@@ -888,9 +941,17 @@ export function createAuthDb({
       return { ok: false, status: 400, message: "At least one active admin account must remain." };
     }
 
+    const ownedDeviceIds = db
+      .prepare("SELECT id FROM devices WHERE user_id = ?")
+      .all(targetId)
+      .map((r) => r.id);
+
     db.exec("BEGIN IMMEDIATE");
     try {
       db.prepare("DELETE FROM sessions WHERE user_id = ?").run(targetId);
+      db.prepare("DELETE FROM oauth_tokens WHERE user_id = ?").run(targetId);
+      db.prepare("DELETE FROM mcp_clients WHERE user_id = ?").run(targetId);
+      db.prepare("DELETE FROM command_logs WHERE user_id = ?").run(targetId);
       db.prepare("DELETE FROM devices WHERE user_id = ?").run(targetId);
       db.prepare("DELETE FROM users WHERE id = ?").run(targetId);
       db.exec("COMMIT");
@@ -899,6 +960,9 @@ export function createAuthDb({
         db.exec("ROLLBACK");
       } catch {}
       return { ok: false, status: 500, message: err?.message || "Failed to delete user." };
+    }
+    if (ownedDeviceIds.length > 0) {
+      onDevicesRevoked?.(ownedDeviceIds, "User deleted by administrator");
     }
     return { ok: true, status: 200, message: `Deleted ${target.email}.` };
   }
@@ -1082,8 +1146,13 @@ export function createAuthDb({
     if (!row) return;
     const now = new Date().toISOString();
     const rawState = String(msg.agent_state || msg.state || "online").toLowerCase();
+    const agentPaused = msg.paused === true || rawState === "paused";
     const normalizedState =
-      row.paused === 1 ? "paused" : rawState === "degraded" ? "degraded" : "online";
+      row.paused === 1 || agentPaused
+        ? "paused"
+        : rawState === "degraded"
+          ? "degraded"
+          : "online";
 
     const cpu = typeof msg.cpu_percent === "number" ? msg.cpu_percent : null;
     const ram =
@@ -1121,7 +1190,7 @@ export function createAuthDb({
 
   function registerUserDevice({ userId, id, name, nickname }) {
     const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(userId);
-    const maxDevices = owner ? Number(owner.max_devices ?? 5) : 100;
+    const maxDevices = owner ? Number(owner.max_devices ?? 5) : 5;
 
     const countRow = db
       .prepare("SELECT COUNT(*) AS cnt FROM devices WHERE user_id = ?")
@@ -1506,15 +1575,17 @@ export function createAuthDb({
     };
   }
 
-  function adminKillDevice(deviceId, paused) {
+  function adminKillDevice(deviceId, paused, hasLiveSocket = false) {
     const row = findDevice(deviceId);
     if (!row) {
       return { ok: false, status: 404, body: { ok: false, message: `Device '${deviceId}' not found.` } };
     }
     const nextPaused = typeof paused === "boolean" ? paused : true;
+    const isLive = !nextPaused && Boolean(hasLiveSocket);
+    const nextStatus = nextPaused ? "paused" : isLive ? "online" : "offline";
     db.prepare("UPDATE devices SET paused = ?, status = ? WHERE id = ?").run(
       nextPaused ? 1 : 0,
-      nextPaused ? "paused" : "offline",
+      nextStatus,
       deviceId
     );
     writeLog(
@@ -1536,7 +1607,7 @@ export function createAuthDb({
         message: nextPaused
           ? `Emergency kill executed on '${deviceId}'.`
           : `Device '${deviceId}' resumed by admin.`,
-        device: toPublicDevice(updated, false),
+        device: toPublicDevice(updated, isLive),
       },
     };
   }
@@ -1607,6 +1678,948 @@ export function createAuthDb({
     };
   }
 
+  // ---------------------------------------------------------------------------
+  // Universal Multi-Auth MCP Clients & OAuth 2.0 (PKCE + DCR)
+  // ---------------------------------------------------------------------------
+
+  function generateMcpSecretNode(authMode, authType) {
+    if (authMode === "no_auth") return `axn_${crypto.randomBytes(24).toString("hex")}`;
+    if (authType === "oauth2") return `axs_${crypto.randomBytes(24).toString("hex")}`;
+    if (authType === "api_key") return `axk_${crypto.randomBytes(24).toString("hex")}`;
+    if (authType === "query_token") return `axq_${crypto.randomBytes(24).toString("hex")}`;
+    return `axb_${crypto.randomBytes(24).toString("hex")}`;
+  }
+
+  function toPublicMcpClientNode(row) {
+    let redirectUris = [];
+    if (row.redirect_uris) {
+      try {
+        const parsed = JSON.parse(row.redirect_uris);
+        if (Array.isArray(parsed)) redirectUris = parsed.map(String);
+      } catch {
+        redirectUris = [];
+      }
+    }
+    return {
+      id: row.id,
+      user_id: row.user_id,
+      name: row.name,
+      auth_mode: row.auth_mode,
+      auth_type: row.auth_type,
+      secret_prefix: row.secret_prefix,
+      oauth_client_id: row.oauth_client_id ?? null,
+      redirect_uris: redirectUris,
+      status: row.status,
+      last_used_at: row.last_used_at ?? null,
+      created_at: row.created_at,
+    };
+  }
+
+  function verifyPkceNode(verifier, challenge, method = "S256") {
+    const cleanVerifier = String(verifier || "").trim();
+    const cleanChallenge = String(challenge || "").trim();
+    if (!cleanVerifier || !cleanChallenge) return false;
+    if (method === "plain") {
+      return safeEqualText(cleanVerifier, cleanChallenge);
+    }
+    if (method !== "S256") return false;
+    const computed = crypto.createHash("sha256").update(cleanVerifier).digest("base64url");
+    return safeEqualText(computed, cleanChallenge);
+  }
+
+  function findMcpClientById(clientId) {
+    return db.prepare("SELECT * FROM mcp_clients WHERE id = ? LIMIT 1").get(clientId) || null;
+  }
+
+  function findMcpClientByOAuthClientId(oauthClientId) {
+    return (
+      db
+        .prepare("SELECT * FROM mcp_clients WHERE oauth_client_id = ? LIMIT 1")
+        .get(oauthClientId) || null
+    );
+  }
+
+  function touchMcpClientLastUsed(clientId) {
+    db.prepare("UPDATE mcp_clients SET last_used_at = ? WHERE id = ?").run(
+      new Date().toISOString(),
+      clientId
+    );
+  }
+
+  function listMcpClients(userId) {
+    const rows = db
+      .prepare("SELECT * FROM mcp_clients WHERE user_id = ? ORDER BY created_at DESC")
+      .all(userId);
+    const clients = rows.map(toPublicMcpClientNode);
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message: `${clients.length} MCP client(s) loaded.`,
+        clients,
+      },
+    };
+  }
+
+  function createMcpClient({ userId, name, auth_mode, auth_type, redirect_uris, origin = "" }) {
+    const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(userId);
+    if (!owner || !owner.active || owner.status === "suspended") {
+      return {
+        ok: false,
+        status: 403,
+        body: { ok: false, message: "Active user account required." },
+      };
+    }
+
+    const validated = validateMcpClientInput({
+      name,
+      authMode: auth_mode,
+      authType: auth_type,
+      redirectUris: redirect_uris,
+    });
+    if (!validated.ok) {
+      return {
+        ok: false,
+        status: 400,
+        body: { ok: false, message: validated.message },
+      };
+    }
+
+    const {
+      name: cleanName,
+      authMode: mode,
+      authType: type,
+      redirectUris: uris,
+    } = validated.data;
+    const id = `cli_${crypto.randomBytes(6).toString("hex")}`;
+    const rawSecret = generateMcpSecretNode(mode, type);
+    const secretHash = sha256Hex(rawSecret);
+    const secretPrefix = rawSecret.slice(0, 8);
+    const oauthClientId = type === "oauth2" ? `axc_${crypto.randomBytes(12).toString("hex")}` : null;
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO mcp_clients (
+         id, user_id, name, auth_mode, auth_type, secret_hash, secret_prefix,
+         oauth_client_id, redirect_uris, status, last_used_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?)`
+    ).run(
+      id,
+      userId,
+      cleanName,
+      mode,
+      type,
+      secretHash,
+      secretPrefix,
+      oauthClientId,
+      uris.length > 0 ? JSON.stringify(uris) : null,
+      now
+    );
+
+    const created = findMcpClientById(id);
+    const client = toPublicMcpClientNode(created);
+    const endpointUrl = buildClientEndpointUrl({
+      origin,
+      clientId: client.id,
+      authMode: client.auth_mode,
+      authType: client.auth_type,
+      rawSecret,
+    });
+    return {
+      ok: true,
+      status: 201,
+      body: {
+        ok: true,
+        message: `MCP client "${cleanName}" created.`,
+        client,
+        rawSecret,
+        endpointUrl,
+      },
+    };
+  }
+
+  function rotateMcpClientSecret({ userId, clientId, origin = "" }) {
+    const row = findMcpClientById(clientId);
+    if (!row || row.user_id !== userId) {
+      return {
+        ok: false,
+        status: 404,
+        body: { ok: false, message: `MCP client '${clientId}' not found.` },
+      };
+    }
+    const rawSecret = generateMcpSecretNode(row.auth_mode, row.auth_type);
+    const secretHash = sha256Hex(rawSecret);
+    const secretPrefix = rawSecret.slice(0, 8);
+
+    db.prepare(
+      `UPDATE mcp_clients SET secret_hash = ?, secret_prefix = ?, status = 'active' WHERE id = ? AND user_id = ?`
+    ).run(secretHash, secretPrefix, clientId, userId);
+
+    if (row.oauth_client_id) {
+      db.prepare("DELETE FROM oauth_tokens WHERE client_id = ?").run(row.oauth_client_id);
+    }
+
+    const updated = toPublicMcpClientNode(findMcpClientById(clientId));
+    const endpointUrl = buildClientEndpointUrl({
+      origin,
+      clientId: updated.id,
+      authMode: updated.auth_mode,
+      authType: updated.auth_type,
+      rawSecret,
+    });
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message: `Secret rotated for "${updated.name}".`,
+        client: updated,
+        rawSecret,
+        endpointUrl,
+      },
+    };
+  }
+
+  function toggleMcpClientStatus({ userId, clientId, status, name }) {
+    const row = findMcpClientById(clientId);
+    if (!row || row.user_id !== userId) {
+      return {
+        ok: false,
+        status: 404,
+        body: { ok: false, message: `MCP client '${clientId}' not found.` },
+      };
+    }
+
+    let nextName = row.name;
+    if (name !== undefined) {
+      const cleanName = String(name || "").trim();
+      if (cleanName.length < 2 || cleanName.length > 64) {
+        return {
+          ok: false,
+          status: 400,
+          body: { ok: false, message: "Client name must be between 2 and 64 characters." },
+        };
+      }
+      nextName = cleanName;
+    }
+
+    const nextStatus =
+      status === "active" || status === "revoked"
+        ? status
+        : row.status === "active"
+          ? "revoked"
+          : "active";
+
+    db.prepare("UPDATE mcp_clients SET name = ?, status = ? WHERE id = ? AND user_id = ?").run(
+      nextName,
+      nextStatus,
+      clientId,
+      userId
+    );
+
+    if (nextStatus === "revoked" && row.oauth_client_id) {
+      db.prepare("DELETE FROM oauth_tokens WHERE client_id = ?").run(row.oauth_client_id);
+    }
+
+    const updated = toPublicMcpClientNode(findMcpClientById(clientId));
+    const message =
+      name !== undefined && status === undefined
+        ? `MCP client renamed to "${updated.name}".`
+        : nextStatus === "revoked"
+          ? `MCP client "${updated.name}" revoked.`
+          : `MCP client "${updated.name}" enabled.`;
+
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message,
+        client: updated,
+      },
+    };
+  }
+
+  function deleteMcpClient({ userId, clientId }) {
+    const row = findMcpClientById(clientId);
+    if (!row || row.user_id !== userId) {
+      return {
+        ok: false,
+        status: 404,
+        body: { ok: false, message: `MCP client '${clientId}' not found.` },
+      };
+    }
+    if (row.oauth_client_id) {
+      db.prepare("DELETE FROM oauth_tokens WHERE client_id = ?").run(row.oauth_client_id);
+    }
+    db.prepare("DELETE FROM mcp_clients WHERE id = ? AND user_id = ?").run(clientId, userId);
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        ok: true,
+        message: `MCP client "${row.name}" deleted.`,
+      },
+    };
+  }
+
+  function authenticateMcpRequest({
+    clientId = "",
+    secretSlug = "",
+    bearerToken = "",
+    apiKey = "",
+    queryToken = "",
+  } = {}) {
+    const nowMs = Date.now();
+    const cid = String(clientId || "").trim();
+    const slug = String(secretSlug || "").trim();
+    const bearer = String(bearerToken || "").trim();
+    const key = String(apiKey || "").trim();
+    const qtok = String(queryToken || "").trim();
+
+    // 1. No-Auth isolated path
+    if (cid || slug) {
+      if (!cid || !slug) {
+        return { ok: false, status: 401, message: "Invalid No-Auth MCP client URL." };
+      }
+      const row = findMcpClientById(cid);
+      if (!row || row.auth_mode !== "no_auth") {
+        return { ok: false, status: 401, message: "Invalid MCP client." };
+      }
+      if (row.status !== "active") {
+        return { ok: false, status: 401, message: `MCP client "${row.name}" is revoked.` };
+      }
+      if (!safeEqualText(sha256Hex(slug), row.secret_hash)) {
+        return { ok: false, status: 401, message: "Invalid MCP client secret." };
+      }
+      const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(row.user_id);
+      if (!owner || !owner.active || owner.status === "suspended") {
+        return { ok: false, status: 403, message: "Account is suspended." };
+      }
+      touchMcpClientLastUsed(row.id);
+      return {
+        ok: true,
+        status: 200,
+        userId: owner.id,
+        clientId: row.id,
+        clientName: row.name,
+        authType: "none",
+      };
+    }
+
+    // 2. Bearer token -> OAuth 2.0 access_token, Bearer client, or legacy hub token
+    if (bearer) {
+      const hash = sha256Hex(bearer);
+
+      const oauthTok = db
+        .prepare(
+          "SELECT * FROM oauth_tokens WHERE code_or_token_hash = ? AND kind = 'access_token' LIMIT 1"
+        )
+        .get(hash);
+      if (oauthTok) {
+        if (Number(oauthTok.expires_at) <= nowMs) {
+          db.prepare("DELETE FROM oauth_tokens WHERE code_or_token_hash = ?").run(hash);
+          return { ok: false, status: 401, message: "OAuth access token expired." };
+        }
+        const client = findMcpClientByOAuthClientId(oauthTok.client_id);
+        if (!client || client.status !== "active") {
+          return { ok: false, status: 401, message: "OAuth client is revoked or deleted." };
+        }
+        const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(oauthTok.user_id);
+        if (!owner || !owner.active || owner.status === "suspended") {
+          return { ok: false, status: 403, message: "Account is suspended." };
+        }
+        touchMcpClientLastUsed(client.id);
+        return {
+          ok: true,
+          status: 200,
+          userId: owner.id,
+          clientId: client.id,
+          clientName: client.name,
+          authType: "oauth2",
+        };
+      }
+
+      const bearerClient = db
+        .prepare("SELECT * FROM mcp_clients WHERE secret_hash = ? AND auth_type = 'bearer' LIMIT 1")
+        .get(hash);
+      if (bearerClient && safeEqualText(hash, bearerClient.secret_hash)) {
+        if (bearerClient.status !== "active") {
+          return { ok: false, status: 401, message: `MCP client "${bearerClient.name}" is revoked.` };
+        }
+        const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(bearerClient.user_id);
+        if (!owner || !owner.active || owner.status === "suspended") {
+          return { ok: false, status: 403, message: "Account is suspended." };
+        }
+        touchMcpClientLastUsed(bearerClient.id);
+        return {
+          ok: true,
+          status: 200,
+          userId: owner.id,
+          clientId: bearerClient.id,
+          clientName: bearerClient.name,
+          authType: "bearer",
+        };
+      }
+
+      const legacy = verifyMcpHubToken(bearer);
+      if (legacy.ok) {
+        return {
+          ok: true,
+          status: 200,
+          userId: legacy.userId,
+          clientName: "Unified Hub Token",
+          authType: "bearer",
+        };
+      }
+      if (legacy.status === 403) return legacy;
+      return { ok: false, status: 401, message: "Invalid Bearer token." };
+    }
+
+    // 3. X-API-Key header
+    if (key) {
+      const hash = sha256Hex(key);
+      const client = db
+        .prepare("SELECT * FROM mcp_clients WHERE secret_hash = ? AND auth_type = 'api_key' LIMIT 1")
+        .get(hash);
+      if (!client || !safeEqualText(hash, client.secret_hash)) {
+        return { ok: false, status: 401, message: "Invalid API key." };
+      }
+      if (client.status !== "active") {
+        return { ok: false, status: 401, message: `MCP client "${client.name}" is revoked.` };
+      }
+      const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(client.user_id);
+      if (!owner || !owner.active || owner.status === "suspended") {
+        return { ok: false, status: 403, message: "Account is suspended." };
+      }
+      touchMcpClientLastUsed(client.id);
+      return {
+        ok: true,
+        status: 200,
+        userId: owner.id,
+        clientId: client.id,
+        clientName: client.name,
+        authType: "api_key",
+      };
+    }
+
+    // 4. Query ?token= parameter
+    if (qtok) {
+      const hash = sha256Hex(qtok);
+      const client = db
+        .prepare("SELECT * FROM mcp_clients WHERE secret_hash = ? AND auth_type = 'query_token' LIMIT 1")
+        .get(hash);
+      if (client && safeEqualText(hash, client.secret_hash)) {
+        if (client.status !== "active") {
+          return { ok: false, status: 401, message: `MCP client "${client.name}" is revoked.` };
+        }
+        const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(client.user_id);
+        if (!owner || !owner.active || owner.status === "suspended") {
+          return { ok: false, status: 403, message: "Account is suspended." };
+        }
+        touchMcpClientLastUsed(client.id);
+        return {
+          ok: true,
+          status: 200,
+          userId: owner.id,
+          clientId: client.id,
+          clientName: client.name,
+          authType: "query_token",
+        };
+      }
+
+      const legacy = verifyMcpHubToken(qtok);
+      if (legacy.ok) {
+        return {
+          ok: true,
+          status: 200,
+          userId: legacy.userId,
+          clientName: "Unified Hub Token",
+          authType: "query_token",
+        };
+      }
+      if (legacy.status === 403) return legacy;
+      return { ok: false, status: 401, message: "Invalid query token." };
+    }
+
+    return {
+      ok: false,
+      status: 401,
+      message: "MCP authentication required (Bearer, X-API-Key, or ?token=).",
+    };
+  }
+
+  function oauthDynamicRegister({
+    client_name,
+    redirect_uris,
+    userId = "",
+    token_endpoint_auth_method = "client_secret_post",
+  } = {}) {
+    const rawName = String(client_name || "Dynamic MCP Client").trim().slice(0, 64);
+    const cleanName = rawName.length >= 2 ? rawName : "MCP Client";
+    const parsedUris = parseRedirectUris(redirect_uris);
+    if (!parsedUris.ok) {
+      return {
+        status: 400,
+        body: { error: "invalid_redirect_uri", error_description: parsedUris.message },
+      };
+    }
+
+    const authMethodRaw = String(token_endpoint_auth_method || "client_secret_post").trim();
+    if (!["client_secret_post", "client_secret_basic", "none"].includes(authMethodRaw)) {
+      return {
+        status: 400,
+        body: {
+          error: "invalid_client_metadata",
+          error_description: "Unsupported token_endpoint_auth_method.",
+        },
+      };
+    }
+
+    const cleanUserId = String(userId || "").trim();
+    if (!cleanUserId) {
+      // Prune stale unbound anonymous DCR rows older than 24 hours
+      const staleCutoff = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+      db.prepare(
+        "DELETE FROM mcp_clients WHERE user_id = '' AND auth_type = 'oauth2' AND created_at < ?"
+      ).run(staleCutoff);
+
+      const countRow = db
+        .prepare("SELECT COUNT(*) AS cnt FROM mcp_clients WHERE user_id = '' AND auth_type = 'oauth2'")
+        .get();
+      if (Number(countRow?.cnt || 0) >= 100) {
+        return {
+          status: 429,
+          body: {
+            error: "too_many_requests",
+            error_description:
+              "Dynamic client registration limit reached. Try again later or register a client in /users/mcp-settings.",
+          },
+        };
+      }
+    }
+
+    const isPublicClient = authMethodRaw === "none";
+    const id = `cli_${crypto.randomBytes(6).toString("hex")}`;
+    const oauthClientId = `axc_${crypto.randomBytes(12).toString("hex")}`;
+    const rawSecret = isPublicClient ? "" : `axs_${crypto.randomBytes(24).toString("hex")}`;
+    const secretHash = isPublicClient ? "" : sha256Hex(rawSecret);
+    const secretPrefix = isPublicClient ? "" : rawSecret.slice(0, 8);
+    const now = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO mcp_clients (
+         id, user_id, name, auth_mode, auth_type, secret_hash, secret_prefix,
+         oauth_client_id, redirect_uris, status, last_used_at, created_at
+       ) VALUES (?, ?, ?, 'auth', 'oauth2', ?, ?, ?, ?, 'active', NULL, ?)`
+    ).run(
+      id,
+      cleanUserId,
+      cleanName,
+      secretHash,
+      secretPrefix,
+      oauthClientId,
+      JSON.stringify(parsedUris.uris),
+      now
+    );
+
+    return {
+      status: 201,
+      body: {
+        client_id: oauthClientId,
+        ...(isPublicClient
+          ? {}
+          : { client_secret: rawSecret, client_secret_expires_at: 0 }),
+        client_id_issued_at: Math.floor(Date.now() / 1000),
+        client_name: cleanName,
+        redirect_uris: parsedUris.uris,
+        grant_types: isPublicClient
+          ? ["authorization_code", "refresh_token"]
+          : ["authorization_code", "client_credentials", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: authMethodRaw,
+      },
+    };
+  }
+
+  function oauthClientLookup({ client_id, redirect_uri } = {}) {
+    const cid = String(client_id || "").trim();
+    const ruri = String(redirect_uri || "").trim();
+    const client = findMcpClientByOAuthClientId(cid);
+    if (!client || client.auth_type !== "oauth2" || client.status !== "active") {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_client",
+        message: "Unknown or revoked OAuth client_id.",
+      };
+    }
+    const pub = toPublicMcpClientNode(client);
+    if (ruri) {
+      if (!isValidOAuthRedirectUri(ruri)) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_request",
+          message: "Invalid redirect_uri.",
+        };
+      }
+      if (pub.redirect_uris.length === 0 || !pub.redirect_uris.includes(ruri)) {
+        return {
+          ok: false,
+          status: 400,
+          error: "invalid_request",
+          message: `redirect_uri '${ruri}' is not registered for this client.`,
+        };
+      }
+    }
+    return { ok: true, status: 200, client: pub };
+  }
+
+  function oauthIssueCode({
+    userId,
+    client_id,
+    redirect_uri,
+    code_challenge = "",
+    code_challenge_method = "S256",
+  } = {}) {
+    const uid = String(userId || "").trim();
+    const cid = String(client_id || "").trim();
+    const ruri = String(redirect_uri || "").trim();
+    const challenge = String(code_challenge || "").trim() || null;
+    const challengeMethod = String(code_challenge_method || "S256").trim() || "S256";
+
+    if (challenge && challengeMethod !== "S256" && challengeMethod !== "plain") {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_request",
+        message: "Unsupported code_challenge_method. Expected 'S256' or 'plain'.",
+      };
+    }
+
+    const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(uid);
+    if (!owner || !owner.active || owner.status === "suspended") {
+      return {
+        ok: false,
+        status: 403,
+        error: "access_denied",
+        message: "Active user session required.",
+      };
+    }
+
+    const client = findMcpClientByOAuthClientId(cid);
+    if (!client || client.auth_type !== "oauth2" || client.status !== "active") {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_client",
+        message: "Unknown or revoked OAuth client.",
+      };
+    }
+    if (client.user_id && client.user_id !== uid) {
+      return {
+        ok: false,
+        status: 403,
+        error: "access_denied",
+        message: "OAuth client belongs to another user.",
+      };
+    }
+    if (!client.secret_hash && !challenge) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_request",
+        message: "PKCE code_challenge is required for public OAuth clients.",
+      };
+    }
+
+    const pub = toPublicMcpClientNode(client);
+    if (!ruri || !isValidOAuthRedirectUri(ruri)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_request",
+        message: "Valid redirect_uri is required.",
+      };
+    }
+    if (pub.redirect_uris.length === 0 || !pub.redirect_uris.includes(ruri)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "invalid_request",
+        message: "redirect_uri does not match registered URIs.",
+      };
+    }
+
+    if (!client.user_id) {
+      db.prepare("UPDATE mcp_clients SET user_id = ? WHERE id = ?").run(uid, client.id);
+    }
+
+    const code = `axcode_${crypto.randomBytes(24).toString("hex")}`;
+    const codeHash = sha256Hex(code);
+    const now = new Date();
+    const expiresAt = now.getTime() + 5 * 60 * 1000;
+
+    db.prepare(
+      `INSERT INTO oauth_tokens (
+         code_or_token_hash, kind, client_id, user_id,
+         code_challenge, code_challenge_method, redirect_uri, expires_at, created_at
+       ) VALUES (?, 'auth_code', ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      codeHash,
+      cid,
+      uid,
+      challenge,
+      challenge ? challengeMethod : null,
+      ruri,
+      expiresAt,
+      now.toISOString()
+    );
+
+    return { ok: true, status: 200, code, expires_in: 300 };
+  }
+
+  function oauthTokenExchange({
+    grant_type,
+    code,
+    redirect_uri,
+    client_id,
+    client_secret,
+    code_verifier,
+    refresh_token,
+  } = {}) {
+    const grantType = String(grant_type || "").trim();
+    const cid = String(client_id || "").trim();
+    const secret = String(client_secret || "").trim();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    db.prepare("DELETE FROM oauth_tokens WHERE expires_at <= ?").run(nowMs);
+
+    const issueTokenPair = (oauthCid, uid, includeRefresh) => {
+      const accessToken = `axat_${crypto.randomBytes(28).toString("hex")}`;
+      const accessTtlSec = 3600;
+      db.prepare(
+        `INSERT INTO oauth_tokens (
+           code_or_token_hash, kind, client_id, user_id,
+           code_challenge, code_challenge_method, redirect_uri, expires_at, created_at
+         ) VALUES (?, 'access_token', ?, ?, NULL, NULL, NULL, ?, ?)`
+      ).run(sha256Hex(accessToken), oauthCid, uid, nowMs + accessTtlSec * 1000, nowIso);
+
+      let nextRefresh;
+      if (includeRefresh) {
+        nextRefresh = `axrt_${crypto.randomBytes(28).toString("hex")}`;
+        db.prepare(
+          `INSERT INTO oauth_tokens (
+             code_or_token_hash, kind, client_id, user_id,
+             code_challenge, code_challenge_method, redirect_uri, expires_at, created_at
+           ) VALUES (?, 'refresh_token', ?, ?, NULL, NULL, NULL, ?, ?)`
+        ).run(sha256Hex(nextRefresh), oauthCid, uid, nowMs + 30 * 24 * 3600 * 1000, nowIso);
+      }
+
+      return {
+        status: 200,
+        body: {
+          access_token: accessToken,
+          token_type: "Bearer",
+          expires_in: accessTtlSec,
+          scope: "mcp:tools",
+          ...(nextRefresh ? { refresh_token: nextRefresh } : {}),
+        },
+      };
+    };
+
+    if (grantType === "authorization_code") {
+      const rawCode = String(code || "").trim();
+      const ruri = String(redirect_uri || "").trim();
+      const verifier = String(code_verifier || "").trim();
+      if (!rawCode) {
+        return {
+          status: 400,
+          body: { error: "invalid_request", error_description: "code is required." },
+        };
+      }
+      const codeHash = sha256Hex(rawCode);
+      const tok = db
+        .prepare(
+          "SELECT * FROM oauth_tokens WHERE code_or_token_hash = ? AND kind = 'auth_code' LIMIT 1"
+        )
+        .get(codeHash);
+
+      if (!tok || Number(tok.expires_at) <= nowMs) {
+        return {
+          status: 400,
+          body: { error: "invalid_grant", error_description: "Authorization code is invalid or expired." },
+        };
+      }
+      // Single-use code consumption
+      db.prepare("DELETE FROM oauth_tokens WHERE code_or_token_hash = ?").run(codeHash);
+
+      if (cid && tok.client_id !== cid) {
+        return {
+          status: 400,
+          body: { error: "invalid_grant", error_description: "client_id mismatch." },
+        };
+      }
+      if (tok.redirect_uri && tok.redirect_uri !== ruri) {
+        return {
+          status: 400,
+          body: {
+            error: "invalid_grant",
+            error_description: "redirect_uri is required and must match the authorization request.",
+          },
+        };
+      }
+
+      const client = findMcpClientByOAuthClientId(tok.client_id);
+      if (!client || client.status !== "active") {
+        return {
+          status: 401,
+          body: { error: "invalid_client", error_description: "OAuth client is inactive or revoked." },
+        };
+      }
+      const isConfidential = Boolean(client.secret_hash);
+      if (isConfidential && secret && !safeEqualText(sha256Hex(secret), client.secret_hash)) {
+        return {
+          status: 401,
+          body: { error: "invalid_client", error_description: "Invalid client_secret." },
+        };
+      }
+      if (tok.code_challenge) {
+        if (!verifyPkceNode(verifier, tok.code_challenge, tok.code_challenge_method || "S256")) {
+          return {
+            status: 400,
+            body: {
+              error: "invalid_grant",
+              error_description: "PKCE code_verifier verification failed.",
+            },
+          };
+        }
+      } else if (!isConfidential || !secret) {
+        return {
+          status: 401,
+          body: {
+            error: "invalid_client",
+            error_description: "PKCE code_challenge or client_secret is required.",
+          },
+        };
+      }
+
+      touchMcpClientLastUsed(client.id);
+      return issueTokenPair(tok.client_id, tok.user_id, true);
+    }
+
+    if (grantType === "client_credentials") {
+      if (!cid || !secret) {
+        return {
+          status: 401,
+          body: {
+            error: "invalid_client",
+            error_description: "client_id and client_secret are required.",
+          },
+        };
+      }
+      const client = findMcpClientByOAuthClientId(cid);
+      if (!client || client.auth_type !== "oauth2" || client.status !== "active" || !client.secret_hash) {
+        return {
+          status: 401,
+          body: { error: "invalid_client", error_description: "Unknown or revoked OAuth client." },
+        };
+      }
+      if (!safeEqualText(sha256Hex(secret), client.secret_hash)) {
+        return {
+          status: 401,
+          body: { error: "invalid_client", error_description: "Invalid client_secret." },
+        };
+      }
+      if (!client.user_id) {
+        return {
+          status: 403,
+          body: {
+            error: "unauthorized_client",
+            error_description: "Client is not bound to a user account.",
+          },
+        };
+      }
+      const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(client.user_id);
+      if (!owner || !owner.active || owner.status === "suspended") {
+        return {
+          status: 403,
+          body: { error: "access_denied", error_description: "User account is suspended." },
+        };
+      }
+      touchMcpClientLastUsed(client.id);
+      return issueTokenPair(cid, client.user_id, false);
+    }
+
+    if (grantType === "refresh_token") {
+      const refTok = String(refresh_token || "").trim();
+      if (!refTok) {
+        return {
+          status: 400,
+          body: { error: "invalid_request", error_description: "refresh_token is required." },
+        };
+      }
+      const refHash = sha256Hex(refTok);
+      const tok = db
+        .prepare(
+          "SELECT * FROM oauth_tokens WHERE code_or_token_hash = ? AND kind = 'refresh_token' LIMIT 1"
+        )
+        .get(refHash);
+      if (!tok || Number(tok.expires_at) <= nowMs) {
+        return {
+          status: 400,
+          body: { error: "invalid_grant", error_description: "Refresh token is invalid or expired." },
+        };
+      }
+      if (cid && tok.client_id !== cid) {
+        return {
+          status: 400,
+          body: { error: "invalid_grant", error_description: "client_id mismatch." },
+        };
+      }
+      const client = findMcpClientByOAuthClientId(tok.client_id);
+      if (!client || client.status !== "active") {
+        return {
+          status: 401,
+          body: { error: "invalid_client", error_description: "OAuth client is revoked." },
+        };
+      }
+      if (client.secret_hash) {
+        if (!secret || !safeEqualText(sha256Hex(secret), client.secret_hash)) {
+          return {
+            status: 401,
+            body: {
+              error: "invalid_client",
+              error_description: "Valid client_secret is required for this confidential OAuth client.",
+            },
+          };
+        }
+      }
+      const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(tok.user_id);
+      if (!owner || !owner.active || owner.status === "suspended") {
+        return {
+          status: 403,
+          body: { error: "access_denied", error_description: "User account is suspended." },
+        };
+      }
+      // Rotate refresh token
+      db.prepare("DELETE FROM oauth_tokens WHERE code_or_token_hash = ?").run(refHash);
+      touchMcpClientLastUsed(client.id);
+      return issueTokenPair(tok.client_id, tok.user_id, true);
+    }
+
+    return {
+      status: 400,
+      body: {
+        error: "unsupported_grant_type",
+        error_description: `Unsupported grant_type '${grantType}'.`,
+      },
+    };
+  }
+
   function close() {
     db.close();
   }
@@ -1636,6 +2649,16 @@ export function createAuthDb({
     getUserMcpHubToken,
     rotateUserMcpHubToken,
     verifyMcpHubToken,
+    listMcpClients,
+    createMcpClient,
+    rotateMcpClientSecret,
+    toggleMcpClientStatus,
+    deleteMcpClient,
+    authenticateMcpRequest,
+    oauthDynamicRegister,
+    oauthClientLookup,
+    oauthIssueCode,
+    oauthTokenExchange,
     resolveUserDevice,
     markDeviceAuthenticated,
     markDeviceDisconnected,
@@ -1654,6 +2677,7 @@ export function createAuthDb({
     listAdminDevices,
     adminKillDevice,
     listAdminLogs,
+    setOnDevicesRevoked,
     close,
   };
 }

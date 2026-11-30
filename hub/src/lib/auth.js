@@ -68,6 +68,7 @@ async function authFetch(path, { method = "GET", body } = {}) {
 export function AuthProvider({ children }) {
   const [ready, setReady] = useState(false);
   const [initialized, setInitialized] = useState(null);
+  const [adminKeyConfigured, setAdminKeyConfigured] = useState(null);
   const [authError, setAuthError] = useState(null);
   const [user, setUser] = useState(null);
   const mode = resolveAuthMode(import.meta.env);
@@ -80,6 +81,7 @@ export function AuthProvider({ children }) {
         const isInit = Boolean(setupRes?.initialized);
         setAuthError(null);
         setInitialized(isInit);
+        setAdminKeyConfigured(true);
         if (!isInit) {
           setUser(null);
           return;
@@ -90,6 +92,7 @@ export function AuthProvider({ children }) {
         const setupRes = await authFetch("/setup-status");
         if (!setupRes || setupRes.ok !== true) {
           setInitialized(null);
+          setAdminKeyConfigured(null);
           setAuthError(setupRes?.message || "Unable to verify Hub initialization status.");
           setAuthToken(null);
           setUser(null);
@@ -99,11 +102,15 @@ export function AuthProvider({ children }) {
         const isInit = Boolean(setupRes.initialized);
         setInitialized(isInit);
         if (!isInit) {
+          setAdminKeyConfigured(null);
           setAuthToken(null);
           setUser(null);
           return;
         }
         const res = await authFetch("/status");
+        setAdminKeyConfigured(
+          typeof res?.adminKeyConfigured === "boolean" ? res.adminKeyConfigured : null
+        );
         if (res.ok && res.authenticated && res.user) {
           setUser(res.user);
         } else {
@@ -217,6 +224,7 @@ export function AuthProvider({ children }) {
     () => ({
       ready,
       initialized,
+      adminKeyConfigured,
       authError,
       mode,
       user,
@@ -233,6 +241,7 @@ export function AuthProvider({ children }) {
     [
       ready,
       initialized,
+      adminKeyConfigured,
       authError,
       mode,
       user,
