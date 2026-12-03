@@ -10,8 +10,9 @@ ChatGPT / Claude ──MCP (Streamable HTTP)──> Cloudflare Worker ──WSS�
                                                     └── Static Assets: PWA dashboard (React)
 ```
 
-- **Edge Hub** (`hub/worker/`): Hono on Cloudflare Workers. One SQLite-backed Durable Object (`AxonHubDO`, binding `HUB_DO`) holds all device state, the live agent sockets, and command logs.
-- **Desktop Agent** (`agent/`): Python → Nuitka onefile `AxonDesk.exe`. Dials OUT to `wss://<hub>/ws/agent` (survives NAT; no inbound ports), executes whitelisted tools under hardware guardrails, optional system tray via `pystray`.
+- **Edge Hub** (`hub/functions/` + `hub/do-worker/src/index.ts`): Hono on Cloudflare Pages Functions + Companion SQLite-backed Durable Object (`AxonHubDO`, binding `HUB_DO`) holding all device state, live WebSocket Hibernation agent sockets, rate limits, and command logs.
+- **Standalone Node Hub** (`server/`): Unified Node.js + Hono + `node:sqlite` + RFC 6455 WebSocket broker (`wsAgent.mjs`) + `@modelcontextprotocol/sdk` Streamable HTTP server with 100% API/schema parity for self-hosted deployments.
+- **Desktop Agent** (`agent/`): Python 3.12 → Nuitka onefile `AxonDesk.exe`. Dials OUT to `wss://<hub>/ws/agent` (survives NAT; no inbound ports), executes whitelisted tools asynchronously via `asyncio.to_thread` under 5-layer hardware guardrails, with optional system tray via `pystray`.
 
 ## 2. SQLite Schema (inside `AxonHubDO`)
 
@@ -38,20 +39,25 @@ CREATE TABLE sessions (
 );
 
 CREATE TABLE devices (
-  id           TEXT PRIMARY KEY,
-  user_id      TEXT NOT NULL DEFAULT '',
-  name         TEXT,
-  nickname     TEXT NOT NULL,                       -- 2–32 chars [a-zA-Z0-9 _-], unique per user (case-insensitive)
-  token_hash   TEXT NOT NULL,
-  status       TEXT NOT NULL DEFAULT 'offline',   -- online | degraded | offline | paused
-  os_info      TEXT,
-  cpu_percent  REAL,
-  ram_percent  REAL,
-  ram_used_mb  REAL,
-  ram_total_mb REAL,
-  last_seen    TEXT,
-  paused       INTEGER NOT NULL DEFAULT 0,
-  created_at   TEXT NOT NULL
+  id            TEXT PRIMARY KEY,
+  user_id       TEXT NOT NULL DEFAULT '',
+  name          TEXT,
+  nickname      TEXT NOT NULL,                      -- 2–32 chars [a-zA-Z0-9 _-], unique per user (case-insensitive)
+  hostname      TEXT,
+  token_hash    TEXT NOT NULL,
+  status        TEXT NOT NULL DEFAULT 'offline',    -- online | degraded | offline | paused
+  os_info       TEXT,
+  cpu_percent   REAL,
+  cpu_count     INTEGER,
+  ram_percent   REAL,
+  ram_used_mb   REAL,
+  ram_total_mb  REAL,
+  disk_total_gb REAL,
+  disk_free_gb  REAL,
+  uptime_sec    REAL,
+  last_seen     TEXT,
+  paused        INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT NOT NULL
 );
 
 CREATE TABLE command_logs (
@@ -90,18 +96,23 @@ CREATE TABLE mcp_clients (
 );
 
 CREATE TABLE oauth_tokens (
-  token_hash      TEXT PRIMARY KEY,                 -- SHA-256 hash of code/access/refresh token
-  token_type      TEXT NOT NULL,                    -- auth_code | access_token | refresh_token
-  client_id       TEXT NOT NULL,
-  user_id         TEXT NOT NULL,
-  redirect_uri    TEXT,
-  code_challenge  TEXT,                             -- PKCE challenge
-  code_method     TEXT,                             -- S256 | plain
-  scope           TEXT,
-  expires_at      TEXT NOT NULL,
-  consumed        INTEGER NOT NULL DEFAULT 0,
-  created_at      TEXT NOT NULL
+  code_or_token_hash    TEXT PRIMARY KEY,           -- SHA-256 hash of single-use auth_code, access_token, or refresh_token
+  kind                  TEXT NOT NULL,              -- auth_code | access_token | refresh_token
+  client_id             TEXT NOT NULL,
+  user_id               TEXT NOT NULL,
+  code_challenge        TEXT,                       -- Mandatory PKCE challenge for authorization_code flow
+  code_challenge_method TEXT,                       -- S256 | plain
+  redirect_uri          TEXT,
+  expires_at            TEXT NOT NULL,
+  created_at            TEXT NOT NULL
 );
+
+CREATE TABLE rate_limits (
+  key      TEXT PRIMARY KEY,                        -- Scope + client IP bucket (e.g. rl:auth_login:<ip>)
+  count    INTEGER NOT NULL,
+  reset_at INTEGER NOT NULL
+);
+CREATE INDEX idx_rate_limits_reset_at ON rate_limits(reset_at);
 ```
 
 ## 3. WebSocket Protocol — `GET /ws/agent`
@@ -115,15 +126,16 @@ Agent connects with `?device_id=<id>&token=<device_token>`. All frames are JSON.
 ```
 Hub validates `sha256(token)` against `devices.token_hash`; replies `auth_ok` or closes with `auth_failed`.
 
-### 3.2 `heartbeat` (agent → hub, every 10s)
+### 3.2 `heartbeat` (agent → hub, every 10s + immediate on local tray pause/resume)
 
 ```json
 { "type": "heartbeat", "device_id": "pc-01",
-  "cpu_percent": 12.4, "ram_percent": 41.0,
-  "ram_used_mb": 6560, "ram_total_mb": 16384,
+  "hostname": "WORKSTATION-01", "cpu_percent": 12.4, "cpu_count": 8,
+  "ram_percent": 41.0, "ram_used_mb": 6560, "ram_total_mb": 16384,
+  "disk_total_gb": 512.0, "disk_free_gb": 340.5, "uptime_sec": 86400,
   "agent_state": "online" }
 ```
-Updates `devices` telemetry columns + `last_seen`. Missed 3 heartbeats (30s) → `status = 'offline'`.
+Updates `devices` telemetry columns, synchronizes `devices.paused` (`1` when `agent_state === "paused"`, `0` when `"online"`/`"degraded"` unless Hub-paused), and updates `last_seen`. Missed 3 heartbeats (30s) → `status = 'offline'` (Node `wsAgent.mjs` also sends `0x9` Ping frames every 10s and closes stale sockets with `4008`).
 
 ### 3.3 `tool_request` (hub → agent)
 
@@ -140,13 +152,14 @@ Updates `devices` telemetry columns + `last_seen`. Missed 3 heartbeats (30s) →
 ```
 `ok:false` carries the EXACT error string in `error`. Hub writes a `command_logs` row and returns the message verbatim to the caller/toast.
 
-### 3.5 `file_chunk` (both directions)
+### 3.5 `file_chunk` (both directions: `POST /api/users/files` push & `POST /api/users/files/pull` pull)
 
 ```json
 { "type": "file_chunk", "transfer_id": "uuid", "seq": 0, "total": 12,
-  "name": "report.pdf", "op": "push" | "pull", "data": "<base64 256KB chunk>" }
+  "name": "report.pdf", "destination": "C:/Users/me/Downloads",
+  "op": "push" | "pull", "data": "<base64 64KB chunk>", "sha256": "<hex>" }
 ```
-Final chunk flagged with `seq == total - 1`; hub/agent ACKs per chunk. SHA-256 verified at completion.
+Enforces `5 MB` per file (`5,242,880` bytes), `10 MB` per batch (`10,485,760` bytes), and `20` files max per batch. Final chunk (`seq == total - 1`) triggers end-to-end SHA-256 verification (`FileCorruptError` on mismatch). For `op: "pull"`, the agent reads the safe whitelisted file in a worker thread, returns base64 + `sha256` + `size`, and the Hub verifies the SHA-256 digest before returning to the browser.
 
 ## 4. MCP Endpoints — `/mcp/hub` (Unified) & `/mcp/:deviceId` (Per-Device)
 
@@ -181,23 +194,23 @@ Final chunk flagged with `seq == total - 1`; hub/agent ACKs per chunk. SHA-256 v
 
 | Tool | Args (`/mcp/hub` adds optional `device?`) | Result |
 |---|---|---|
-| `list_devices` (`/mcp/hub` only) | — | `{ ok, count, devices: [{ id, nickname, status, paused, os_info, cpu_percent, ram_percent, last_seen }] }` |
-| `get_system_info` | `{ device? }` | `{ os_info, cpu_percent, ram_percent, ram_used_mb, ram_total_mb, agent_state }` |
-| `execute_command` | `{ device?, command, timeout_sec? }` | `{ stdout, stderr, exit_code }` |
-| `read_file` | `{ device?, path, offset?, max_lines? }` | `{ content, size, truncated }` |
-| `write_file` | `{ device?, path, content?, content_base64?, mode? }` | `{ bytes_written }` |
-| `list_directory` | `{ device?, path }` | `{ entries: [{ name, type, size }] }` |
-| `delete_path` | `{ device?, path }` | `{ deleted: true }` |
+| `list_devices` (`/mcp/hub` only) | — | `{ ok, count, devices: [{ id, nickname, hostname, status, paused, os_info, cpu_percent, cpu_count, ram_percent, disk_total_gb, disk_free_gb, uptime_sec, last_seen }] }` |
+| `get_system_info` | `{ device? }` | `{ os_info, hostname, cpu_percent, cpu_count, ram_percent, ram_used_mb, ram_total_mb, disk_total_gb, disk_free_gb, uptime_sec, agent_state }` |
+| `execute_command` | `{ device?, command, timeout_sec?, shell?, cwd? }` | `{ stdout, stderr, exit_code, timed_out, truncated, duration_ms }` |
+| `read_file` | `{ device?, path, offset?, length?, encoding? }` | `{ content, size, offset, bytes_read, truncated }` |
+| `write_file` | `{ device?, path, content?, content_base64?, mode?, encoding? }` | `{ path, bytes_written, mode }` |
+| `list_directory` | `{ device?, path?, recursive? }` | `{ path, entries: [{ name, type, size, modified_at }], count, truncated }` |
+| `delete_path` | `{ device?, path, recursive? }` | `{ path, deleted: true, type }` |
 
 Every `tools/call` result is `{ ok, device?, device_id?, message, data? }` where `message` is the exact agent/hub response.
 
 ## 5. Five-Layer Hardware Guardrails (agent-side, mandatory)
 
-1. **Pre-execution circuit breaker** — sample `psutil` every 2s; if RAM > 85% or CPU > 90% sustained 10s → `DEGRADED`; new tool requests rejected with exact message `"Agent busy: resource threshold exceeded"`; auto-recover after 30s clear.
-2. **Low-priority execution** — all subprocesses spawned with `creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS` on Windows.
-3. **Single-task semaphore** — `max_concurrent = 1`; extra requests queue or reject with `"Agent busy: task in progress"`.
-4. **Hard timeout + tree kill** — default 15s, max 30s; on expiry `taskkill /PID <pid> /T /F` kills the whole process tree; result `status = "timeout"`.
-5. **Output caps** — file reads capped at 100 KB / 500 lines; stdout+stderr capped at 32 KB (truncate marker appended).
+1. **Pre-execution circuit breaker** — sample `psutil` every 2s (`_CPU_SAMPLE_WINDOW_SEC = 2.0`); if RAM > `max_ram_percent` (default 85%) or CPU > `max_cpu_percent` (default 90%) is sustained for 10s (`CIRCUIT_BREAKER_SUSTAINED_SEC = 10.0`) → latches `DEGRADED`; new tool and `file_chunk` requests are rejected across all tools with `"CircuitBreakerTriggered: Agent busy: resource threshold exceeded..."`; auto-recovers after 30s (`CIRCUIT_COOLDOWN_SEC = 30.0`) of healthy readings.
+2. **Low-priority & non-blocking execution** — all subprocesses spawned with `BELOW_NORMAL_PRIORITY_CLASS | CREATE_NEW_PROCESS_GROUP` on Windows (`nice(10)` on POSIX), and all blocking disk/directory/chunk/taskkill operations offloaded to worker threads via `asyncio.to_thread`.
+3. **Single-task non-blocking concurrency lock** — `max_concurrent = 1`; concurrent tool or chunk requests fail-fast immediately with `"Agent busy: task in progress"` without stalling the asyncio event loop.
+4. **Hard timeout + tree kill** — default 15s, clamped to `[1, 30]`s; on expiry `taskkill /PID <pid> /T /F` (Windows) or `psutil` tree kill terminates the entire process tree in a worker thread; result `status = "timeout"`.
+5. **Output & payload caps** — file reads capped at 100 KB / 500 lines (`5 MB` max source file size, `64 KB` binary null-byte probe); file writes capped at `5 MB` per file / `10 MB` per batch; `list_directory` capped at 500 entries; stdout+stderr capped at 32 KB (`\n...[truncated at 32 KB]` appended).
 
 ## 6. Dashboard Contract (3-Tier Scope Lock & UI Freeze)
 

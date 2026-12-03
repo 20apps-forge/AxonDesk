@@ -77,6 +77,13 @@ class AgentTray:
         if pystray is None or Image is None:
             log.info("System tray unavailable (pystray/pillow not installed); running headless.")
             return False
+        if (
+            sys.platform.startswith("linux")
+            and not os.environ.get("DISPLAY")
+            and not os.environ.get("WAYLAND_DISPLAY")
+        ):
+            log.info("System tray unavailable (no DISPLAY/WAYLAND_DISPLAY); running headless.")
+            return False
 
         try:
             menu = pystray.Menu(

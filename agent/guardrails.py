@@ -77,14 +77,17 @@ def _linux_fallback_resources() -> dict:
     }
 
 
-_CPU_SAMPLE_WINDOW_SEC = 0.8
+_CPU_SAMPLE_WINDOW_SEC = 2.0
 _LAST_CPU_SAMPLE_AT = 0.0
 _LAST_CPU_PERCENT: float | None = None
 _LAST_PSUTIL_OBJ: object | None = None
 
+CIRCUIT_BREAKER_SUSTAINED_SEC = 10.0
+CIRCUIT_COOLDOWN_SEC = 30.0
+
 
 def sample_system_resources(refresh: bool = False) -> dict:
-    """Measure current CPU and RAM usage."""
+    """Measure current CPU and RAM usage with a 2s non-blocking cache window."""
     global _LAST_CPU_SAMPLE_AT, _LAST_CPU_PERCENT, _LAST_PSUTIL_OBJ
 
     if psutil is not None:
@@ -186,27 +189,83 @@ def kill_process_tree(pid: int) -> None:
 
 
 class CircuitBreaker:
-    """Pre-execution RAM & CPU threshold guard."""
+    """
+    Pre-execution RAM & CPU threshold guard with sustained-breach latching
+    (10s continuous threshold breach -> 30s healthy cooldown before auto-recovery).
+    """
 
     def __init__(
         self,
         max_ram_percent: float = DEFAULT_MAX_RAM_PERCENT,
         max_cpu_percent: float = DEFAULT_MAX_CPU_PERCENT,
+        sustained_sec: float = CIRCUIT_BREAKER_SUSTAINED_SEC,
+        cooldown_sec: float = CIRCUIT_COOLDOWN_SEC,
+        require_sustained: bool = False,
     ) -> None:
         self.max_ram_percent = float(max_ram_percent)
         self.max_cpu_percent = float(max_cpu_percent)
+        self.sustained_sec = max(0.0, float(sustained_sec))
+        self.cooldown_sec = max(0.0, float(cooldown_sec))
+        self.require_sustained = bool(require_sustained)
+        self._breach_started_at: float | None = None
+        self._tripped: bool = False
+        self._tripped_at: float | None = None
+        self._healthy_since: float | None = None
+        self._degraded_until: float = 0.0
 
-    def check(self) -> tuple[bool, str, dict]:
+    @property
+    def tripped(self) -> bool:
+        return self._tripped
+
+    def reset_trip(self) -> None:
+        self._breach_started_at = None
+        self._tripped = False
+        self._tripped_at = None
+        self._healthy_since = None
+        self._degraded_until = 0.0
+
+    def check(self, now: float | None = None) -> tuple[bool, str, dict]:
+        current = time.monotonic() if now is None else float(now)
         sample = sample_system_resources()
         ram = float(sample["ram_percent"])
         cpu = float(sample["cpu_percent"])
-        if ram > self.max_ram_percent or cpu > self.max_cpu_percent:
+        over_limit = ram > self.max_ram_percent or cpu > self.max_cpu_percent
+
+        if over_limit:
+            self._healthy_since = None
+            if self._breach_started_at is None:
+                self._breach_started_at = current
+            breach_duration = current - self._breach_started_at
+            if breach_duration >= self.sustained_sec:
+                self._tripped = True
+                self._tripped_at = current
+                self._degraded_until = current + self.cooldown_sec
+
+            if self._tripped or not self.require_sustained:
+                msg = (
+                    f"CircuitBreakerTriggered: System RAM at {ram:.1f}% "
+                    f"(limit {self.max_ram_percent:.1f}%) or CPU at {cpu:.1f}% "
+                    f"(limit {self.max_cpu_percent:.1f}%). Task aborted to prevent system freeze."
+                )
+                return False, msg, sample
+            return True, "", sample
+
+        # Below threshold: clear short transient breach if not tripped
+        self._breach_started_at = None
+        if self._tripped:
+            if self._healthy_since is None:
+                self._healthy_since = current
+                self._degraded_until = current + self.cooldown_sec
+            if (current - self._healthy_since) >= self.cooldown_sec:
+                self.reset_trip()
+                return True, "", sample
+            remaining = max(0.1, self._degraded_until - current)
             msg = (
-                f"CircuitBreakerTriggered: System RAM at {ram:.1f}% "
-                f"(limit {self.max_ram_percent:.1f}%) or CPU at {cpu:.1f}% "
-                f"(limit {self.max_cpu_percent:.1f}%). Task aborted to prevent system freeze."
+                f"CircuitBreakerTriggered: Agent busy: resource threshold exceeded "
+                f"(cooldown {remaining:.1f}s remaining; System RAM at {ram:.1f}%, CPU at {cpu:.1f}%)."
             )
             return False, msg, sample
+
         return True, "", sample
 
 
@@ -218,6 +277,9 @@ class HardwareGuardrails:
         self.breaker = CircuitBreaker(
             max_ram_percent=float(cfg.get("max_ram_percent", DEFAULT_MAX_RAM_PERCENT)),
             max_cpu_percent=float(cfg.get("max_cpu_percent", DEFAULT_MAX_CPU_PERCENT)),
+            sustained_sec=float(cfg.get("circuit_sustained_sec", CIRCUIT_BREAKER_SUSTAINED_SEC)),
+            cooldown_sec=float(cfg.get("circuit_cooldown_sec", CIRCUIT_COOLDOWN_SEC)),
+            require_sustained=bool(cfg.get("circuit_require_sustained", False)),
         )
         self.default_timeout_sec = self.clamp_timeout(
             cfg.get("cmd_timeout_sec", DEFAULT_CMD_TIMEOUT_SEC),
@@ -322,7 +384,8 @@ class HardwareGuardrails:
                 if os.name == "nt":
                     below_normal = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
                     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-                    kwargs["creationflags"] = below_normal | no_window
+                    new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                    kwargs["creationflags"] = below_normal | no_window | new_group
                     if shell == "powershell":
                         proc = await asyncio.create_subprocess_exec(
                             "powershell.exe",
@@ -336,7 +399,31 @@ class HardwareGuardrails:
                         proc = await asyncio.create_subprocess_shell(command, **kwargs)
                 else:
                     kwargs["start_new_session"] = True
-                    proc = await asyncio.create_subprocess_shell(command, **kwargs)
+                    if shell == "powershell":
+                        import shutil as _shutil
+
+                        pwsh_bin = _shutil.which("pwsh") or _shutil.which("powershell")
+                        if not pwsh_bin:
+                            return {
+                                "ok": False,
+                                "status": "error",
+                                "error": "PowerShell (pwsh) is not installed on this host.",
+                                "exit_code": None,
+                                "duration_ms": 0,
+                                "stdout": "",
+                                "stderr": "",
+                                "truncated": False,
+                            }
+                        proc = await asyncio.create_subprocess_exec(
+                            pwsh_bin,
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-Command",
+                            command,
+                            **kwargs,
+                        )
+                    else:
+                        proc = await asyncio.create_subprocess_shell(command, **kwargs)
 
                 raw_stdout, raw_stderr = await asyncio.wait_for(
                     proc.communicate(),
@@ -360,7 +447,7 @@ class HardwareGuardrails:
             except asyncio.TimeoutError:
                 duration_ms = int((time.monotonic() - started) * 1000)
                 if proc is not None and proc.pid:
-                    kill_process_tree(proc.pid)
+                    await asyncio.to_thread(kill_process_tree, proc.pid)
                     try:
                         await asyncio.wait_for(proc.wait(), timeout=2.0)
                     except Exception:
@@ -387,3 +474,4 @@ class HardwareGuardrails:
                     "stderr": "",
                     "truncated": False,
                 }
+

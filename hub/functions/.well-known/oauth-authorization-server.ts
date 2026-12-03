@@ -1,5 +1,21 @@
+function resolvePublicOrigin(request: Request): string {
+  const url = new URL(request.url);
+  const rawProto = (request.headers.get("X-Forwarded-Proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const proto = rawProto === "https" || rawProto === "http" ? rawProto : url.protocol.replace(":", "");
+  const rawHost = (request.headers.get("X-Forwarded-Host") || request.headers.get("Host") || "")
+    .split(",")[0]
+    ?.trim();
+  if (rawHost && /^[a-zA-Z0-9._:-]+$/.test(rawHost)) {
+    return `${proto}://${rawHost}`;
+  }
+  return `${proto}://${url.host}`;
+}
+
 export const onRequestGet: PagesFunction<HubEnv> = async ({ request }) => {
-  const origin = new URL(request.url).origin;
+  const origin = resolvePublicOrigin(request);
   return Response.json(
     {
       issuer: origin,

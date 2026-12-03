@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { Hono } from "hono";
+import { getClientIp, isHttpsRequest, resolvePublicOrigin } from "./authRoutes.mjs";
 
 const OAUTH_CSRF_COOKIE = "axondesk_oauth_csrf";
 
@@ -38,16 +39,15 @@ function safeEqualToken(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function buildCsrfCookie(token, reqUrl, maxAgeSec) {
-  const isHttps = String(reqUrl || "").startsWith("https://");
+function buildCsrfCookie(token, c, maxAgeSec) {
+  const isHttps = isHttpsRequest(c);
   const attrs = [
     `${OAUTH_CSRF_COOKIE}=${encodeURIComponent(token)}`,
     "HttpOnly",
-    "SameSite=Lax",
     "Path=/api/oauth/authorize",
     `Max-Age=${maxAgeSec}`,
+    isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax",
   ];
-  if (isHttps) attrs.push("Secure");
   return attrs.join("; ");
 }
 
@@ -165,7 +165,7 @@ export function createWellKnownRoutes() {
   const router = new Hono();
 
   router.get("/oauth-protected-resource", (c) => {
-    const origin = new URL(c.req.url).origin;
+    const origin = resolvePublicOrigin(c);
     c.header("Cache-Control", "public, max-age=300");
     return c.json({
       resource: `${origin}/mcp/hub`,
@@ -177,7 +177,7 @@ export function createWellKnownRoutes() {
   });
 
   router.get("/oauth-authorization-server", (c) => {
-    const origin = new URL(c.req.url).origin;
+    const origin = resolvePublicOrigin(c);
     c.header("Cache-Control", "public, max-age=300");
     return c.json({
       issuer: origin,
@@ -197,29 +197,6 @@ export function createWellKnownRoutes() {
 
 export function createOAuthRoutes(authDb) {
   const router = new Hono();
-  const dcrRateLimit = new Map();
-
-  function checkDcrRateLimit(clientIp) {
-    const key = String(clientIp || "unknown").slice(0, 64);
-    const now = Date.now();
-    const windowMs = 15 * 60 * 1000;
-    const maxPerWindow = 20;
-    const timestamps = (dcrRateLimit.get(key) || []).filter((ts) => now - ts < windowMs);
-    if (timestamps.length >= maxPerWindow) {
-      dcrRateLimit.set(key, timestamps);
-      return false;
-    }
-    timestamps.push(now);
-    dcrRateLimit.set(key, timestamps);
-    if (dcrRateLimit.size > 500) {
-      for (const [ip, list] of dcrRateLimit.entries()) {
-        if (!list.some((ts) => now - ts < windowMs)) {
-          dcrRateLimit.delete(ip);
-        }
-      }
-    }
-    return true;
-  }
 
   router.post("/register", async (c) => {
     const body = await c.req.json().catch(() => null);
@@ -230,27 +207,14 @@ export function createOAuthRoutes(authDb) {
       );
     }
     const user = c.get("sessionUser");
-    if (!user) {
-      const clientIp =
-        (c.req.header("cf-connecting-ip") || "").trim() ||
-        (c.req.header("x-forwarded-for") || "").split(",")[0]?.trim() ||
-        "unknown";
-      if (!checkDcrRateLimit(clientIp)) {
-        return c.json(
-          {
-            error: "too_many_requests",
-            error_description: "Too many dynamic client registration requests. Try again later.",
-          },
-          429
-        );
-      }
-    }
     const res = authDb.oauthDynamicRegister({
       client_name: body.client_name,
       redirect_uris: body.redirect_uris,
       token_endpoint_auth_method: body.token_endpoint_auth_method,
       userId: user?.id || "",
+      clientIp: getClientIp(c),
     });
+    if (res.retryAfterSec) c.header("Retry-After", String(res.retryAfterSec));
     c.header("Cache-Control", "no-store");
     return c.json(res.body, res.status);
   });
@@ -277,7 +241,13 @@ export function createOAuthRoutes(authDb) {
         400
       );
     }
-    if (codeChallenge && codeChallengeMethod !== "S256" && codeChallengeMethod !== "plain") {
+    if (!codeChallenge) {
+      return c.json(
+        { error: "invalid_request", error_description: "PKCE code_challenge is required." },
+        400
+      );
+    }
+    if (codeChallengeMethod !== "S256" && codeChallengeMethod !== "plain") {
       return c.json(
         {
           error: "invalid_request",
@@ -290,7 +260,8 @@ export function createOAuthRoutes(authDb) {
     const user = c.get("sessionUser");
     if (!user) {
       const nextPath = `${url.pathname}${url.search}`;
-      return c.redirect(`${url.origin}/users/login?next=${encodeURIComponent(nextPath)}`, 302);
+      const publicOrigin = resolvePublicOrigin(c);
+      return c.redirect(`${publicOrigin}/users/login?next=${encodeURIComponent(nextPath)}`, 302);
     }
 
     const lookup = authDb.oauthClientLookup({ client_id: clientId, redirect_uri: redirectUri });
@@ -303,7 +274,7 @@ export function createOAuthRoutes(authDb) {
 
     const csrfToken = crypto.randomBytes(32).toString("hex");
     c.header("Cache-Control", "no-store");
-    c.header("Set-Cookie", buildCsrfCookie(csrfToken, c.req.url, 600), { append: true });
+    c.header("Set-Cookie", buildCsrfCookie(csrfToken, c, 600), { append: true });
     return c.html(
       renderConsentHtml({
         clientName: lookup.client.name,
@@ -368,6 +339,12 @@ export function createOAuthRoutes(authDb) {
         400
       );
     }
+    if (action !== "deny" && !codeChallenge) {
+      return c.json(
+        { error: "invalid_request", error_description: "PKCE code_challenge is required." },
+        400
+      );
+    }
     if (codeChallenge && codeChallengeMethod !== "S256" && codeChallengeMethod !== "plain") {
       return c.json(
         {
@@ -387,7 +364,7 @@ export function createOAuthRoutes(authDb) {
     }
 
     c.header("Cache-Control", "no-store");
-    c.header("Set-Cookie", buildCsrfCookie("", c.req.url, 0), { append: true });
+    c.header("Set-Cookie", buildCsrfCookie("", c, 0), { append: true });
 
     const target = new URL(redirectUri);
     if (action === "deny") {
@@ -435,7 +412,8 @@ export function createOAuthRoutes(authDb) {
     if (!payload.client_id && basic.clientId) payload.client_id = basic.clientId;
     if (!payload.client_secret && basic.clientSecret) payload.client_secret = basic.clientSecret;
 
-    const res = authDb.oauthTokenExchange(payload);
+    const res = authDb.oauthTokenExchange({ ...payload, clientIp: getClientIp(c) });
+    if (res.retryAfterSec) c.header("Retry-After", String(res.retryAfterSec));
     c.header("Cache-Control", "no-store");
     c.header("Pragma", "no-cache");
     return c.json(res.body, res.status);

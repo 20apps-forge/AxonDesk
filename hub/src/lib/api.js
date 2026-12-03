@@ -24,8 +24,12 @@ export function saveHubSettings({ hubUrl }) {
   else localStorage.removeItem(HUB_URL_KEY);
 }
 
+export function isDemoMode() {
+  return Boolean(import.meta.env.DEV && import.meta.env.VITE_API_MODE !== "live");
+}
+
 async function loadDemo() {
-  if (!import.meta.env.DEV) return null;
+  if (!isDemoMode()) return null;
   const mod = await import("./demoWorkspace.js");
   return mod.demoWorkspace;
 }
@@ -66,19 +70,19 @@ async function fileToBase64(file) {
 export const api = {
   // --- Public ---
   async getPublicStatus() {
-    if (import.meta.env.DEV) return (await loadDemo()).getPublicStatus();
+    if (isDemoMode()) return (await loadDemo()).getPublicStatus();
     return requestJson("/api/auth/public-status", { method: "GET" });
   },
 
   // --- User Workspace (/api/users/*) ---
   async listUserDevices() {
-    if (import.meta.env.DEV) return (await loadDemo()).userListDevices();
+    if (isDemoMode()) return (await loadDemo()).userListDevices();
     return requestJson("/api/users/devices", { method: "GET" });
   },
 
   async registerUserDevice({ id, name, nickname }) {
     const cleanNickname = (nickname ?? name ?? "").trim();
-    if (import.meta.env.DEV) {
+    if (isDemoMode()) {
       return (await loadDemo()).userRegisterDevice({ id, name: cleanNickname, nickname: cleanNickname });
     }
     return requestJson("/api/users/devices", {
@@ -91,7 +95,7 @@ export const api = {
   },
 
   async updateUserDevice(deviceId, patch) {
-    if (import.meta.env.DEV) return (await loadDemo()).userUpdateDevice(deviceId, patch);
+    if (isDemoMode()) return (await loadDemo()).userUpdateDevice(deviceId, patch);
     return requestJson(`/api/users/devices/${encodeURIComponent(deviceId)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
@@ -99,22 +103,22 @@ export const api = {
   },
 
   async getUserMcpHub() {
-    if (import.meta.env.DEV) return (await loadDemo()).userGetMcpHub();
+    if (isDemoMode()) return (await loadDemo()).userGetMcpHub();
     return requestJson("/api/users/mcp-hub", { method: "GET" });
   },
 
   async rotateUserMcpHub() {
-    if (import.meta.env.DEV) return (await loadDemo()).userRotateMcpHub();
+    if (isDemoMode()) return (await loadDemo()).userRotateMcpHub();
     return requestJson("/api/users/mcp-hub/rotate", { method: "POST" });
   },
 
   async listMcpClients() {
-    if (import.meta.env.DEV) return (await loadDemo()).userListMcpClients();
+    if (isDemoMode()) return (await loadDemo()).userListMcpClients();
     return requestJson("/api/users/mcp-clients", { method: "GET" });
   },
 
   async createMcpClient(payload) {
-    if (import.meta.env.DEV) return (await loadDemo()).userCreateMcpClient(payload);
+    if (isDemoMode()) return (await loadDemo()).userCreateMcpClient(payload);
     return requestJson("/api/users/mcp-clients", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -122,7 +126,7 @@ export const api = {
   },
 
   async updateMcpClient(clientId, patch) {
-    if (import.meta.env.DEV) return (await loadDemo()).userUpdateMcpClient(clientId, patch);
+    if (isDemoMode()) return (await loadDemo()).userUpdateMcpClient(clientId, patch);
     return requestJson(`/api/users/mcp-clients/${encodeURIComponent(clientId)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
@@ -130,28 +134,28 @@ export const api = {
   },
 
   async rotateMcpClient(clientId) {
-    if (import.meta.env.DEV) return (await loadDemo()).userRotateMcpClient(clientId);
+    if (isDemoMode()) return (await loadDemo()).userRotateMcpClient(clientId);
     return requestJson(`/api/users/mcp-clients/${encodeURIComponent(clientId)}/rotate`, {
       method: "POST",
     });
   },
 
   async deleteMcpClient(clientId) {
-    if (import.meta.env.DEV) return (await loadDemo()).userDeleteMcpClient(clientId);
+    if (isDemoMode()) return (await loadDemo()).userDeleteMcpClient(clientId);
     return requestJson(`/api/users/mcp-clients/${encodeURIComponent(clientId)}`, {
       method: "DELETE",
     });
   },
 
   async rotateDeviceToken(deviceId) {
-    if (import.meta.env.DEV) return (await loadDemo()).userRotateDeviceToken(deviceId);
+    if (isDemoMode()) return (await loadDemo()).userRotateDeviceToken(deviceId);
     return requestJson(`/api/users/devices/${encodeURIComponent(deviceId)}/rotate-token`, {
       method: "POST",
     });
   },
 
   async toggleUserDevicePause(deviceId, paused) {
-    if (import.meta.env.DEV) return (await loadDemo()).userTogglePause(deviceId, paused);
+    if (isDemoMode()) return (await loadDemo()).userTogglePause(deviceId, paused);
     return requestJson(`/api/users/devices/${encodeURIComponent(deviceId)}/pause`, {
       method: "POST",
       body: JSON.stringify({ paused }),
@@ -159,14 +163,14 @@ export const api = {
   },
 
   async deleteUserDevice(deviceId) {
-    if (import.meta.env.DEV) return (await loadDemo()).userDeleteDevice(deviceId);
+    if (isDemoMode()) return (await loadDemo()).userDeleteDevice(deviceId);
     return requestJson(`/api/users/devices/${encodeURIComponent(deviceId)}`, {
       method: "DELETE",
     });
   },
 
   async listUserLogs({ deviceId, limit } = {}) {
-    if (import.meta.env.DEV) return (await loadDemo()).userListLogs();
+    if (isDemoMode()) return (await loadDemo()).userListLogs();
     const qs = new URLSearchParams();
     if (deviceId) qs.set("deviceId", deviceId);
     if (limit) qs.set("limit", String(limit));
@@ -175,7 +179,7 @@ export const api = {
   },
 
   async runUserCommand({ deviceId, command, timeout_sec }) {
-    if (import.meta.env.DEV) return (await loadDemo()).userRunCommand({ deviceId, command });
+    if (isDemoMode()) return (await loadDemo()).userRunCommand({ deviceId, command });
     return requestJson("/api/users/commands", {
       method: "POST",
       body: JSON.stringify({ deviceId, command, timeout_sec }),
@@ -183,7 +187,7 @@ export const api = {
   },
 
   async invokeUserTool({ deviceId, tool, args }) {
-    if (import.meta.env.DEV) return (await loadDemo()).userInvokeTool({ deviceId, tool, args });
+    if (isDemoMode()) return (await loadDemo()).userInvokeTool({ deviceId, tool, args });
     return requestJson("/api/users/tools", {
       method: "POST",
       body: JSON.stringify({ deviceId, tool, args }),
@@ -191,7 +195,7 @@ export const api = {
   },
 
   async pushUserFiles({ deviceId, remotePath, files }) {
-    if (import.meta.env.DEV) {
+    if (isDemoMode()) {
       return (await loadDemo()).userPushFiles({ deviceId, remotePath, files });
     }
     const encodedFiles = await Promise.all(
@@ -206,19 +210,29 @@ export const api = {
     });
   },
 
+  async pullUserFile({ deviceId, remotePath }) {
+    if (isDemoMode()) {
+      return (await loadDemo()).userPullFile({ deviceId, remotePath });
+    }
+    return requestJson("/api/users/files/pull", {
+      method: "POST",
+      body: JSON.stringify({ deviceId, remotePath }),
+    });
+  },
+
   // --- Admin Panel (/api/admin/*) ---
   async getAdminStats() {
-    if (import.meta.env.DEV) return (await loadDemo()).adminGetStats();
+    if (isDemoMode()) return (await loadDemo()).adminGetStats();
     return requestJson("/api/admin/stats", { method: "GET" });
   },
 
   async listAdminUsers() {
-    if (import.meta.env.DEV) return (await loadDemo()).adminListUsers();
+    if (isDemoMode()) return (await loadDemo()).adminListUsers();
     return requestJson("/api/admin/users", { method: "GET" });
   },
 
   async createAdminUser(payload) {
-    if (import.meta.env.DEV) return (await loadDemo()).adminCreateUser(payload);
+    if (isDemoMode()) return (await loadDemo()).adminCreateUser(payload);
     return requestJson("/api/admin/users", {
       method: "POST",
       body: JSON.stringify(payload),
@@ -226,7 +240,7 @@ export const api = {
   },
 
   async updateAdminUser(userId, patch) {
-    if (import.meta.env.DEV) return (await loadDemo()).adminUpdateUser(userId, patch);
+    if (isDemoMode()) return (await loadDemo()).adminUpdateUser(userId, patch);
     return requestJson(`/api/admin/users/${encodeURIComponent(userId)}`, {
       method: "PATCH",
       body: JSON.stringify(patch),
@@ -234,19 +248,19 @@ export const api = {
   },
 
   async deleteAdminUser(userId) {
-    if (import.meta.env.DEV) return (await loadDemo()).adminDeleteUser(userId);
+    if (isDemoMode()) return (await loadDemo()).adminDeleteUser(userId);
     return requestJson(`/api/admin/users/${encodeURIComponent(userId)}`, {
       method: "DELETE",
     });
   },
 
   async listAdminDevices() {
-    if (import.meta.env.DEV) return (await loadDemo()).adminListDevices();
+    if (isDemoMode()) return (await loadDemo()).adminListDevices();
     return requestJson("/api/admin/devices", { method: "GET" });
   },
 
   async killAdminDevice(deviceId, paused = true) {
-    if (import.meta.env.DEV) return (await loadDemo()).adminKillDevice(deviceId, paused);
+    if (isDemoMode()) return (await loadDemo()).adminKillDevice(deviceId, paused);
     return requestJson(`/api/admin/devices/${encodeURIComponent(deviceId)}/kill`, {
       method: "POST",
       body: JSON.stringify({ paused }),
@@ -254,19 +268,19 @@ export const api = {
   },
 
   async listAdminLogs(limit = 150) {
-    if (import.meta.env.DEV) return (await loadDemo()).adminListLogs();
+    if (isDemoMode()) return (await loadDemo()).adminListLogs();
     return requestJson(`/api/admin/logs?limit=${encodeURIComponent(String(limit))}`, {
       method: "GET",
     });
   },
 
   async getAdminSettings() {
-    if (import.meta.env.DEV) return (await loadDemo()).adminGetSettings();
+    if (isDemoMode()) return (await loadDemo()).adminGetSettings();
     return requestJson("/api/admin/settings", { method: "GET" });
   },
 
   async updateAdminSettings(settings) {
-    if (import.meta.env.DEV) return (await loadDemo()).adminUpdateSettings(settings);
+    if (isDemoMode()) return (await loadDemo()).adminUpdateSettings(settings);
     return requestJson("/api/admin/settings", {
       method: "PUT",
       body: JSON.stringify(settings),

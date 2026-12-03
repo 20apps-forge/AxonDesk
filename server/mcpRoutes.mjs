@@ -1,381 +1,666 @@
 import { Hono } from "hono";
+import { createRequire } from "node:module";
 import { invokeDeviceTool } from "./workspaceRoutes.mjs";
-import { buildHubMcpInstructions } from "../hub/src/lib/deviceNickname.js";
+import { extractBearer, parseCookies, resolvePublicOrigin } from "./authRoutes.mjs";
 
-const MCP_TOOLS = [
-  {
-    name: "get_system_info",
-    description: "Get live OS, CPU, and RAM telemetry for the target device.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  {
-    name: "execute_command",
-    description: "Execute a shell command on the device (BELOW_NORMAL priority, max 30s timeout).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        command: { type: "string", minLength: 1 },
-        timeout_sec: { type: "number", minimum: 1, maximum: 30 },
-        shell: { type: "string", enum: ["auto", "powershell"] },
-      },
-      required: ["command"],
-    },
-  },
-  {
-    name: "read_file",
-    description: "Read a file from the device (capped at 100 KB / 500 lines).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: { type: "string", minLength: 1 },
-        offset: { type: "integer", minimum: 0 },
-        length: { type: "integer", minimum: 1, maximum: 500 },
-      },
-      required: ["path"],
-    },
-  },
-  {
-    name: "write_file",
-    description: "Write UTF-8 text or base64-encoded content to a file on the device.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: { type: "string", minLength: 1 },
-        content: { type: "string" },
-        content_base64: { type: "string" },
-        mode: { type: "string", enum: ["rewrite", "append"] },
-      },
-      required: ["path"],
-    },
-  },
-  {
-    name: "list_directory",
-    description: "List files and directories at a path on the device.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: { type: "string", minLength: 1 },
-        depth: { type: "integer", minimum: 1, maximum: 5 },
-      },
-      required: ["path"],
-    },
-  },
-  {
-    name: "delete_path",
-    description: "Delete a file or target path on the device.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: { type: "string", minLength: 1 },
-      },
-      required: ["path"],
-    },
-  },
-];
+const hubRequire = createRequire(new URL("../hub/package.json", import.meta.url));
+const { McpServer } = hubRequire("@modelcontextprotocol/sdk/server/mcp.js");
+const { WebStandardStreamableHTTPServerTransport } = hubRequire(
+  "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
+);
+const { z } = hubRequire("zod");
 
-const HUB_MCP_TOOLS = [
-  {
-    name: "list_devices",
-    description:
-      "List all user devices with their nickname, status, OS info, CPU percent, and RAM percent.",
-    inputSchema: { type: "object", properties: {} },
-  },
-  ...MCP_TOOLS.map((tool) => ({
-    ...tool,
-    inputSchema: {
-      ...tool.inputSchema,
-      properties: {
-        device: {
-          type: "string",
-          description: "Target device nickname or ID",
+const DEVICE_PARAM_DESCRIPTION =
+  'Optional target device nickname or ID (e.g. "Home-PC", "Office-Laptop"). If omitted and only one device is online, it is selected automatically; otherwise call list_devices first.';
+
+function buildHubInstructions(devices) {
+  if (!devices || devices.length === 0) {
+    return (
+      "Connected to AxonDesk Unified Multi-Device Hub. No desktop devices are registered yet. " +
+      "Ask the user to add a device in the AxonDesk dashboard and start AxonDesk.exe."
+    );
+  }
+  const summary = devices
+    .map((d) => `"${d.nickname || d.name || d.id}" (id: ${d.id}, status: ${d.status})`)
+    .join(", ");
+  return (
+    `Connected to AxonDesk Unified Multi-Device Hub. Available user devices: ${summary}. ` +
+    `Users refer to their computers by nickname (e.g. "check RAM on ${devices[0].nickname || devices[0].id}"). ` +
+    `Pass the nickname or device ID in the optional "device" parameter of any tool, or call "list_devices" first to inspect live status.`
+  );
+}
+
+async function callResolvedHubDeviceTool(
+  authDb,
+  broker,
+  userId,
+  deviceQuery,
+  tool,
+  args
+) {
+  let target;
+  try {
+    target = authDb.resolveUserDevice(userId, deviceQuery, (devId) =>
+      broker.hasLiveSocket(devId)
+    );
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const liveDevices = authDb.listUserDevices(userId, (devId) =>
+      broker.hasLiveSocket(devId)
+    );
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({
+            ok: false,
+            message,
+            devices: liveDevices.map((d) => ({
+              id: d.id,
+              nickname: d.nickname || d.name || d.id,
+              status: d.status,
+              os: d.os,
+            })),
+          }),
         },
-        ...tool.inputSchema.properties,
+      ],
+      isError: true,
+    };
+  }
+
+  const rpc = await invokeDeviceTool(authDb, broker, {
+    userId,
+    deviceId: target.id,
+    tool,
+    args,
+    skipOwnershipCheck: false,
+  });
+
+  const payload = rpc.body || { ok: false, message: "Empty tool response" };
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          ok: Boolean(payload.ok),
+          device: target.nickname || target.name || target.id,
+          device_id: target.id,
+          message: payload.message,
+          ...(payload.data !== undefined ? { data: payload.data } : {}),
+        }),
+      },
+    ],
+    isError: !payload.ok,
+  };
+}
+
+async function callDirectDeviceTool(authDb, broker, userId, deviceId, tool, args) {
+  const rpc = await invokeDeviceTool(authDb, broker, {
+    userId,
+    deviceId,
+    tool,
+    args,
+    skipOwnershipCheck: true,
+  });
+  const payload = rpc.body || { ok: false, message: "Empty tool response" };
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          ok: Boolean(payload.ok),
+          message: payload.message,
+          ...(payload.data !== undefined ? { data: payload.data } : {}),
+        }),
+      },
+    ],
+    isError: !payload.ok,
+  };
+}
+
+function createUnifiedHubMcpServer(authDb, broker, userId, devices) {
+  const server = new McpServer(
+    {
+      name: "axondesk-unified-hub",
+      version: "1.1.0",
+    },
+    {
+      instructions: buildHubInstructions(devices),
+    }
+  );
+
+  server.registerTool(
+    "list_devices",
+    {
+      description:
+        "List all desktop computers registered to this user account with their friendly nickname, device ID, online/paused/offline status, OS, CPU%, and RAM%.",
+      inputSchema: {},
+    },
+    async () => {
+      const liveDevices = authDb.listUserDevices(userId, (devId) => broker.hasLiveSocket(devId));
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              ok: true,
+              count: liveDevices.length,
+              devices: liveDevices.map((d) => ({
+                id: d.id,
+                nickname: d.nickname || d.name || d.id,
+                status: d.status,
+                paused: d.paused,
+                os: d.os,
+                cpu_percent: d.cpu_percent,
+                ram_percent: d.ram_percent,
+                last_seen: d.last_seen,
+              })),
+            }),
+          },
+        ],
+        isError: false,
+      };
+    }
+  );
+
+  server.registerTool(
+    "get_system_info",
+    {
+      description:
+        "Get live OS, CPU, and RAM telemetry for a target device by nickname or device ID.",
+      inputSchema: {
+        device: z.string().optional().describe(DEVICE_PARAM_DESCRIPTION),
       },
     },
-  })),
-];
+    async ({ device }) =>
+      callResolvedHubDeviceTool(authDb, broker, userId, device, "get_system_info", {})
+  );
 
-function summarizeHubDevice(d) {
-  return {
-    id: d.id,
-    nickname: d.nickname || d.name || d.id,
-    status: d.status || "offline",
-    paused: Boolean(d.paused),
-    os_info: d.os_info ?? null,
-    cpu_percent: d.cpu_percent ?? null,
-    ram_percent: d.ram_percent ?? null,
-  };
+  server.registerTool(
+    "execute_command",
+    {
+      description:
+        "Execute a shell command on the target device (BELOW_NORMAL priority, max 30s timeout).",
+      inputSchema: {
+        device: z.string().optional().describe(DEVICE_PARAM_DESCRIPTION),
+        command: z.string().min(1),
+        timeout_sec: z.number().min(1).max(30).optional(),
+        shell: z.enum(["auto", "powershell"]).optional(),
+      },
+    },
+    async ({ device, command, timeout_sec, shell }) =>
+      callResolvedHubDeviceTool(authDb, broker, userId, device, "execute_command", {
+        command,
+        ...(timeout_sec !== undefined ? { timeout_sec } : {}),
+        ...(shell !== undefined ? { shell } : {}),
+      })
+  );
+
+  server.registerTool(
+    "read_file",
+    {
+      description:
+        "Read a file from the target device (capped at 100 KB / 500 lines).",
+      inputSchema: {
+        device: z.string().optional().describe(DEVICE_PARAM_DESCRIPTION),
+        path: z.string().min(1),
+        offset: z.number().int().min(0).optional(),
+        length: z.number().int().min(1).max(500).optional(),
+      },
+    },
+    async ({ device, path, offset, length }) =>
+      callResolvedHubDeviceTool(authDb, broker, userId, device, "read_file", {
+        path,
+        ...(offset !== undefined ? { offset } : {}),
+        ...(length !== undefined ? { length } : {}),
+      })
+  );
+
+  server.registerTool(
+    "write_file",
+    {
+      description:
+        "Write UTF-8 text or base64-encoded content to a file on the target device.",
+      inputSchema: {
+        device: z.string().optional().describe(DEVICE_PARAM_DESCRIPTION),
+        path: z.string().min(1),
+        content: z.string().optional(),
+        content_base64: z.string().optional(),
+        mode: z.enum(["rewrite", "append"]).optional(),
+      },
+    },
+    async ({ device, path, content, content_base64, mode }) => {
+      if (content === undefined && content_base64 === undefined) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                message: "Either 'content' or 'content_base64' is required.",
+              }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      return callResolvedHubDeviceTool(authDb, broker, userId, device, "write_file", {
+        path,
+        ...(content !== undefined ? { content } : {}),
+        ...(content_base64 !== undefined ? { content_base64 } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+      });
+    }
+  );
+
+  server.registerTool(
+    "list_directory",
+    {
+      description: "List files and directories at a path on the target device.",
+      inputSchema: {
+        device: z.string().optional().describe(DEVICE_PARAM_DESCRIPTION),
+        path: z.string().min(1),
+        depth: z.number().int().min(1).max(5).optional(),
+      },
+    },
+    async ({ device, path, depth }) =>
+      callResolvedHubDeviceTool(authDb, broker, userId, device, "list_directory", {
+        path,
+        ...(depth !== undefined ? { depth } : {}),
+      })
+  );
+
+  server.registerTool(
+    "delete_path",
+    {
+      description: "Delete a file or target path on the target device.",
+      inputSchema: {
+        device: z.string().optional().describe(DEVICE_PARAM_DESCRIPTION),
+        path: z.string().min(1),
+      },
+    },
+    async ({ device, path }) =>
+      callResolvedHubDeviceTool(authDb, broker, userId, device, "delete_path", { path })
+  );
+
+  return server;
+}
+
+function createDirectDeviceMcpServer(authDb, broker, userId, deviceId) {
+  const server = new McpServer({
+    name: `axondesk-${deviceId}`,
+    version: "1.0.0",
+  });
+
+  server.registerTool(
+    "get_system_info",
+    {
+      description: "Get live OS, CPU, and RAM telemetry for the target device.",
+      inputSchema: {},
+    },
+    async () => callDirectDeviceTool(authDb, broker, userId, deviceId, "get_system_info", {})
+  );
+
+  server.registerTool(
+    "execute_command",
+    {
+      description:
+        "Execute a shell command on the device (BELOW_NORMAL priority, max 30s timeout).",
+      inputSchema: {
+        command: z.string().min(1),
+        timeout_sec: z.number().min(1).max(30).optional(),
+        shell: z.enum(["auto", "powershell"]).optional(),
+      },
+    },
+    async ({ command, timeout_sec, shell }) =>
+      callDirectDeviceTool(authDb, broker, userId, deviceId, "execute_command", {
+        command,
+        ...(timeout_sec !== undefined ? { timeout_sec } : {}),
+        ...(shell !== undefined ? { shell } : {}),
+      })
+  );
+
+  server.registerTool(
+    "read_file",
+    {
+      description: "Read a file from the device (capped at 100 KB / 500 lines).",
+      inputSchema: {
+        path: z.string().min(1),
+        offset: z.number().int().min(0).optional(),
+        length: z.number().int().min(1).max(500).optional(),
+      },
+    },
+    async ({ path, offset, length }) =>
+      callDirectDeviceTool(authDb, broker, userId, deviceId, "read_file", {
+        path,
+        ...(offset !== undefined ? { offset } : {}),
+        ...(length !== undefined ? { length } : {}),
+      })
+  );
+
+  server.registerTool(
+    "write_file",
+    {
+      description:
+        "Write UTF-8 text or base64-encoded content to a file on the device.",
+      inputSchema: {
+        path: z.string().min(1),
+        content: z.string().optional(),
+        content_base64: z.string().optional(),
+        mode: z.enum(["rewrite", "append"]).optional(),
+      },
+    },
+    async ({ path, content, content_base64, mode }) => {
+      if (content === undefined && content_base64 === undefined) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                ok: false,
+                message: "Either 'content' or 'content_base64' is required.",
+              }),
+            },
+          ],
+          isError: true,
+        };
+      }
+      return callDirectDeviceTool(authDb, broker, userId, deviceId, "write_file", {
+        path,
+        ...(content !== undefined ? { content } : {}),
+        ...(content_base64 !== undefined ? { content_base64 } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+      });
+    }
+  );
+
+  server.registerTool(
+    "list_directory",
+    {
+      description: "List files and directories at a path on the device.",
+      inputSchema: {
+        path: z.string().min(1),
+        depth: z.number().int().min(1).max(5).optional(),
+      },
+    },
+    async ({ path, depth }) =>
+      callDirectDeviceTool(authDb, broker, userId, deviceId, "list_directory", {
+        path,
+        ...(depth !== undefined ? { depth } : {}),
+      })
+  );
+
+  server.registerTool(
+    "delete_path",
+    {
+      description: "Delete a file or target path on the device.",
+      inputSchema: {
+        path: z.string().min(1),
+      },
+    },
+    async ({ path }) =>
+      callDirectDeviceTool(authDb, broker, userId, deviceId, "delete_path", { path })
+  );
+
+  return server;
+}
+
+function normalizeJsonRpcMessage(msg) {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return msg;
+  if (msg.method === "initialize") {
+    const existingParams =
+      msg.params && typeof msg.params === "object" && !Array.isArray(msg.params)
+        ? msg.params
+        : {};
+    return {
+      ...msg,
+      params: {
+        protocolVersion: existingParams.protocolVersion || "2024-11-05",
+        capabilities:
+          existingParams.capabilities && typeof existingParams.capabilities === "object"
+            ? existingParams.capabilities
+            : {},
+        clientInfo:
+          existingParams.clientInfo && typeof existingParams.clientInfo === "object"
+            ? existingParams.clientInfo
+            : { name: "mcp-client", version: "1.0.0" },
+        ...existingParams,
+      },
+    };
+  }
+  return msg;
+}
+
+async function handleStreamableMcpRequest(c, server) {
+  const rawReq = c.req.raw;
+  const headers = new Headers(rawReq.headers);
+  const accept = headers.get("accept") || "";
+  if (!accept.includes("application/json") || !accept.includes("text/event-stream")) {
+    headers.set("accept", "application/json, text/event-stream");
+  }
+  if (rawReq.method === "POST" && !headers.get("content-type")) {
+    headers.set("content-type", "application/json");
+  }
+
+  let parsedBody = undefined;
+  if (rawReq.method === "POST") {
+    const bodyJson = await rawReq.clone().json().catch(() => null);
+    if (!bodyJson || typeof bodyJson !== "object") {
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: invalid JSON-RPC payload." },
+        },
+        400
+      );
+    }
+    parsedBody = Array.isArray(bodyJson)
+      ? bodyJson.map(normalizeJsonRpcMessage)
+      : normalizeJsonRpcMessage(bodyJson);
+  }
+
+  const normalizedReq = new Request(rawReq.url, {
+    method: rawReq.method,
+    headers,
+    body:
+      rawReq.method === "POST" && parsedBody !== undefined
+        ? JSON.stringify(parsedBody)
+        : undefined,
+  });
+
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
+  });
+
+  try {
+    await server.connect(transport);
+    return await transport.handleRequest(
+      normalizedReq,
+      parsedBody !== undefined ? { parsedBody } : undefined
+    );
+  } finally {
+    await transport.close().catch(() => {});
+    await server.close().catch(() => {});
+  }
 }
 
 export function createMcpRoutes(authDb, broker) {
   const router = new Hono();
 
-  const handleHubMcp = async (c) => {
-    const userId = String(c.get("mcpHubUserId") || "").trim();
-    if (!userId) {
-      return c.json(
-        { ok: false, message: "MCP authentication required (Bearer, X-API-Key, or ?token=)." },
-        401
-      );
-    }
+  const resolveHubAuth = (c) => {
+    const bearer = extractBearer(c);
+    const apiKeyHeader = (
+      c.req.header("x-api-key") ||
+      c.req.header("X-API-Key") ||
+      ""
+    ).trim();
+    const queryToken = (c.req.query("token") || "").trim();
 
-    const fetchDevices = () =>
-      authDb.listUserDevices(userId, (devId) => broker.hasLiveSocket(devId)).map(summarizeHubDevice);
-
-    if (c.req.method === "GET") {
-      const devices = fetchDevices();
-      return c.json({
-        ok: true,
-        protocol: "mcp-streamable-http",
-        server: "axondesk-hub",
-        instructions: buildHubMcpInstructions(devices),
-        devices,
-        tools: HUB_MCP_TOOLS.map((t) => t.name),
+    if (bearer || apiKeyHeader || queryToken) {
+      const multi = authDb.authenticateMcpRequest({
+        bearerToken: bearer,
+        apiKey: apiKeyHeader,
+        queryToken,
       });
+      if (multi.ok) return { userId: multi.userId };
     }
 
-    if (c.req.method === "DELETE") {
-      return c.json({ ok: true });
+    const cookies = parseCookies(c.req.header("cookie"));
+    const sessionToken = bearer || cookies.axondesk_session || "";
+    if (sessionToken) {
+      const user = authDb.verifySession(sessionToken);
+      if (user) return { userId: user.id };
     }
 
-    if (c.req.method !== "POST") {
-      return c.json({ ok: false, message: "Method not allowed." }, 405);
-    }
-
-    const rpc = await c.req.json().catch(() => null);
-    if (!rpc || typeof rpc !== "object") {
-      return c.json(
-        { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
-        400
-      );
-    }
-
-    const id = rpc.id ?? null;
-    const method = String(rpc.method || "");
-
-    if (method === "initialize") {
-      const devices = fetchDevices();
-      return c.json({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: "axondesk-hub", version: "1.0.0" },
-          instructions: buildHubMcpInstructions(devices),
-        },
-      });
-    }
-
-    if (method === "notifications/initialized" || method === "ping") {
-      return c.json({ jsonrpc: "2.0", id, result: {} });
-    }
-
-    if (method === "tools/list") {
-      return c.json({
-        jsonrpc: "2.0",
-        id,
-        result: { tools: HUB_MCP_TOOLS },
-      });
-    }
-
-    if (method === "tools/call") {
-      const params = rpc.params && typeof rpc.params === "object" ? rpc.params : {};
-      const toolName = String(params.name || "");
-      const args =
-        params.arguments && typeof params.arguments === "object" ? { ...params.arguments } : {};
-
-      if (toolName === "list_devices") {
-        const devices = fetchDevices();
-        return c.json({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify({ ok: true, count: devices.length, devices }),
-              },
-            ],
-            isError: false,
-          },
-        });
-      }
-
-      const valid = MCP_TOOLS.some((t) => t.name === toolName);
-      if (!valid) {
-        return c.json({
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Unknown tool: ${toolName}` },
-        });
-      }
-
-      const targetDevice = typeof args.device === "string" ? args.device : undefined;
-      delete args.device;
-
-      let resolved;
-      try {
-        resolved = authDb.resolveUserDevice(userId, targetDevice, (devId) =>
-          broker.hasLiveSocket(devId)
-        );
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return c.json({
-          jsonrpc: "2.0",
-          id,
-          result: {
-            content: [{ type: "text", text: JSON.stringify({ ok: false, message }) }],
-            isError: true,
-          },
-        });
-      }
-
-      const res = await invokeDeviceTool(authDb, broker, {
-        userId,
-        deviceId: resolved.id,
-        tool: toolName,
-        args,
-        skipOwnershipCheck: false,
-      });
-
-      return c.json({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                ok: Boolean(res.body.ok),
-                device: resolved.nickname,
-                device_id: resolved.id,
-                message: res.body.message,
-                ...(res.body.data !== undefined ? { data: res.body.data } : {}),
-              }),
-            },
-          ],
-          isError: !res.body.ok,
-        },
-      });
-    }
-
-    return c.json({
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` },
-    });
+    return null;
   };
 
-  // Unified Multi-Device MCP Endpoint (/mcp/hub)
-  router.all("/hub", handleHubMcp);
+  const unauthorizedHubResponse = (c) => {
+    const origin = resolvePublicOrigin(c);
+    const resourceMetadataUrl = `${origin}/.well-known/oauth-protected-resource`;
+    return c.json(
+      {
+        ok: false,
+        error: "unauthorized",
+        message:
+          "Missing or invalid MCP credentials. Provide Authorization: Bearer <token>, X-API-Key: <key>, ?token=<token>, or complete OAuth 2.0 discovery.",
+      },
+      401,
+      {
+        "WWW-Authenticate": `Bearer resource_metadata="${resourceMetadataUrl}"`,
+      }
+    );
+  };
 
-  // Isolated No-Auth MCP Endpoint (/mcp/c/:clientId/:secretSlug)
-  router.all("/c/:clientId/:secretSlug", handleHubMcp);
+  // Mode 1: Zero-Header No-Auth isolated endpoint (/mcp/c/:clientId/:secretSlug)
+  router.all("/c/:clientId/:secretSlug", async (c) => {
+    const clientId = decodeURIComponent(c.req.param("clientId") || "").trim();
+    const secretSlug = decodeURIComponent(c.req.param("secretSlug") || "").trim();
+    const verified = authDb.authenticateMcpRequest({ clientId, secretSlug });
+    if (!verified.ok) {
+      return c.json(
+        { ok: false, message: verified.message || "Invalid or revoked No-Auth MCP endpoint URL." },
+        verified.status || 401
+      );
+    }
 
-  // Per-Device MCP Endpoint (/mcp/:deviceId — preserved intact)
+    const devices = authDb.listUserDevices(verified.userId, (devId) =>
+      broker.hasLiveSocket(devId)
+    );
+    if (c.req.method === "GET") {
+      const accept = c.req.header("accept") || "";
+      if (!accept.includes("text/event-stream")) {
+        return c.json({
+          ok: true,
+          protocol: "mcp-streamable-http",
+          mode: "unified-hub-no-auth",
+          client_id: verified.clientId,
+          devices: devices.map((d) => ({
+            id: d.id,
+            nickname: d.nickname || d.name || d.id,
+            status: d.status,
+          })),
+        });
+      }
+    }
+
+    const server = createUnifiedHubMcpServer(authDb, broker, verified.userId, devices);
+    return handleStreamableMcpRequest(c, server);
+  });
+
+  // Unified Multi-Device MCP Hub (/mcp/hub)
+  router.all("/hub", async (c) => {
+    const auth = resolveHubAuth(c);
+    if (!auth) {
+      return unauthorizedHubResponse(c);
+    }
+
+    const devices = authDb.listUserDevices(auth.userId, (devId) =>
+      broker.hasLiveSocket(devId)
+    );
+    if (c.req.method === "GET") {
+      const accept = c.req.header("accept") || "";
+      if (!accept.includes("text/event-stream")) {
+        return c.json({
+          ok: true,
+          protocol: "mcp-streamable-http",
+          mode: "unified-hub",
+          devices: devices.map((d) => ({
+            id: d.id,
+            nickname: d.nickname || d.name || d.id,
+            status: d.status,
+          })),
+        });
+      }
+    }
+
+    const server = createUnifiedHubMcpServer(authDb, broker, auth.userId, devices);
+    return handleStreamableMcpRequest(c, server);
+  });
+
+  // Per-Device MCP Endpoint (/mcp/:deviceId)
   router.all("/:deviceId", async (c) => {
-    const deviceId = decodeURIComponent(String(c.req.param("deviceId") || "")).trim();
+    const deviceId = decodeURIComponent(c.req.param("deviceId") || "").trim();
     if (!deviceId) {
       return c.json({ ok: false, message: "Missing deviceId route parameter." }, 400);
     }
 
-    if (c.req.method === "GET") {
-      return c.json({
-        ok: true,
-        protocol: "mcp-streamable-http",
-        server: `axondesk-${deviceId}`,
-        tools: MCP_TOOLS.map((t) => t.name),
-      });
-    }
+    const bearer = extractBearer(c);
+    const queryToken = (c.req.query("token") || "").trim();
+    const candidateDeviceToken = bearer || queryToken;
 
-    if (c.req.method === "DELETE") {
-      return c.json({ ok: true });
-    }
+    let verifiedDevice = candidateDeviceToken
+      ? authDb.verifyMcpAccess(deviceId, candidateDeviceToken)
+      : null;
 
-    if (c.req.method !== "POST") {
-      return c.json({ ok: false, message: "Method not allowed." }, 405);
-    }
-
-    const rpc = await c.req.json().catch(() => null);
-    if (!rpc || typeof rpc !== "object") {
+    let deviceRow = verifiedDevice?.ok ? authDb.findDevice(deviceId) : null;
+    if (!verifiedDevice || (!verifiedDevice.ok && verifiedDevice.status === 401)) {
+      const cookies = parseCookies(c.req.header("cookie"));
+      const sessionTok = bearer || cookies.axondesk_session || "";
+      const sessionUser = sessionTok ? authDb.verifySession(sessionTok) : null;
+      if (!sessionUser) {
+        return c.json(
+          { ok: false, message: "Invalid or missing MCP device token." },
+          401
+        );
+      }
+      const row = authDb.findDevice(deviceId);
+      if (!row || (row.user_id !== sessionUser.id && sessionUser.role !== "admin")) {
+        return c.json({ ok: false, message: `Device '${deviceId}' not found.` }, 404);
+      }
+      if (row.paused === 1) {
+        return c.json({ ok: false, message: `Device '${deviceId}' is paused.` }, 423);
+      }
+      deviceRow = row;
+    } else if (!verifiedDevice.ok) {
       return c.json(
-        { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
-        400
+        { ok: false, message: verifiedDevice.message },
+        verifiedDevice.status || 423
       );
     }
 
-    const id = rpc.id ?? null;
-    const method = String(rpc.method || "");
-
-    if (method === "initialize") {
-      return c.json({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: "2024-11-05",
-          capabilities: { tools: {} },
-          serverInfo: { name: `axondesk-${deviceId}`, version: "1.0.0" },
-        },
-      });
-    }
-
-    if (method === "notifications/initialized" || method === "ping") {
-      return c.json({ jsonrpc: "2.0", id, result: {} });
-    }
-
-    if (method === "tools/list") {
-      return c.json({
-        jsonrpc: "2.0",
-        id,
-        result: { tools: MCP_TOOLS },
-      });
-    }
-
-    if (method === "tools/call") {
-      const params = rpc.params && typeof rpc.params === "object" ? rpc.params : {};
-      const toolName = String(params.name || "");
-      const args = params.arguments && typeof params.arguments === "object" ? params.arguments : {};
-      const valid = MCP_TOOLS.some((t) => t.name === toolName);
-      if (!valid) {
+    if (c.req.method === "GET") {
+      const accept = c.req.header("accept") || "";
+      if (!accept.includes("text/event-stream")) {
         return c.json({
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Unknown tool: ${toolName}` },
+          ok: true,
+          protocol: "mcp-streamable-http",
+          deviceId,
+          nickname: deviceRow?.nickname || deviceRow?.name || deviceId,
+          status: broker.hasLiveSocket(deviceId) ? "online" : "offline",
         });
       }
-      const res = await invokeDeviceTool(authDb, broker, {
-        userId: "",
-        deviceId,
-        tool: toolName,
-        args,
-        skipOwnershipCheck: true,
-      });
-      return c.json({
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                ok: Boolean(res.body.ok),
-                ...(res.body.device_nickname ? { device: res.body.device_nickname } : {}),
-                message: res.body.message,
-                ...(res.body.data !== undefined ? { data: res.body.data } : {}),
-              }),
-            },
-          ],
-          isError: !res.body.ok,
-        },
-      });
     }
 
-    return c.json({
-      jsonrpc: "2.0",
-      id,
-      error: { code: -32601, message: `Method not found: ${method}` },
-    });
+    const server = createDirectDeviceMcpServer(
+      authDb,
+      broker,
+      deviceRow?.user_id || verifiedDevice?.userId || "system",
+      deviceId
+    );
+    return handleStreamableMcpRequest(c, server);
   });
 
   return router;

@@ -44,16 +44,41 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function buildCsrfCookie(token: string, requestUrl: string, maxAgeSec: number): string {
-  const isHttps = requestUrl.startsWith("https://");
+function isHttpsRequest(request: Request): boolean {
+  const proto = (request.headers.get("X-Forwarded-Proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  if (proto === "https") return true;
+  if (proto === "http") return false;
+  return request.url.startsWith("https://");
+}
+
+function resolvePublicOrigin(request: Request): string {
+  const url = new URL(request.url);
+  const rawProto = (request.headers.get("X-Forwarded-Proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const proto = rawProto === "https" || rawProto === "http" ? rawProto : url.protocol.replace(":", "");
+  const rawHost = (request.headers.get("X-Forwarded-Host") || request.headers.get("Host") || "")
+    .split(",")[0]
+    ?.trim();
+  if (rawHost && /^[a-zA-Z0-9._:-]+$/.test(rawHost)) {
+    return `${proto}://${rawHost}`;
+  }
+  return `${proto}://${url.host}`;
+}
+
+function buildCsrfCookie(token: string, request: Request, maxAgeSec: number): string {
+  const isHttps = isHttpsRequest(request);
   const attrs = [
     `${OAUTH_CSRF_COOKIE}=${encodeURIComponent(token)}`,
     "HttpOnly",
-    "SameSite=Lax",
     "Path=/api/oauth/authorize",
     `Max-Age=${maxAgeSec}`,
+    isHttps ? "SameSite=None; Secure; Partitioned" : "SameSite=Lax",
   ];
-  if (isHttps) attrs.push("Secure");
   return attrs.join("; ");
 }
 
@@ -212,7 +237,13 @@ export const onRequestGet: PagesFunction<HubEnv> = async ({ request, env, data }
       { status: 400 }
     );
   }
-  if (codeChallenge && codeChallengeMethod !== "S256" && codeChallengeMethod !== "plain") {
+  if (!codeChallenge) {
+    return Response.json(
+      { error: "invalid_request", error_description: "PKCE code_challenge is required." },
+      { status: 400 }
+    );
+  }
+  if (codeChallengeMethod !== "S256" && codeChallengeMethod !== "plain") {
     return Response.json(
       {
         error: "invalid_request",
@@ -226,7 +257,8 @@ export const onRequestGet: PagesFunction<HubEnv> = async ({ request, env, data }
   const sessionUser = data?.sessionUser;
   if (!sessionUser) {
     const nextPath = `${url.pathname}${url.search}`;
-    const loginUrl = `${url.origin}/users/login?next=${encodeURIComponent(nextPath)}`;
+    const publicOrigin = resolvePublicOrigin(request);
+    const loginUrl = `${publicOrigin}/users/login?next=${encodeURIComponent(nextPath)}`;
     return Response.redirect(loginUrl, 302);
   }
 
@@ -275,7 +307,7 @@ export const onRequestGet: PagesFunction<HubEnv> = async ({ request, env, data }
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Set-Cookie": buildCsrfCookie(csrfToken, request.url, 600),
+      "Set-Cookie": buildCsrfCookie(csrfToken, request, 600),
     },
   });
 };
@@ -331,6 +363,12 @@ export const onRequestPost: PagesFunction<HubEnv> = async ({ request, env, data 
       { status: 400 }
     );
   }
+  if (action !== "deny" && !codeChallenge) {
+    return Response.json(
+      { error: "invalid_request", error_description: "PKCE code_challenge is required." },
+      { status: 400 }
+    );
+  }
   if (codeChallenge && codeChallengeMethod !== "S256" && codeChallengeMethod !== "plain") {
     return Response.json(
       {
@@ -362,7 +400,7 @@ export const onRequestPost: PagesFunction<HubEnv> = async ({ request, env, data 
     );
   }
 
-  const clearCookie = buildCsrfCookie("", request.url, 0);
+  const clearCookie = buildCsrfCookie("", request, 0);
 
   if (action === "deny") {
     return buildErrorRedirect(

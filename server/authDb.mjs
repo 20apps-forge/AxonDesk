@@ -166,8 +166,9 @@ function toPublicUser(row, deviceCount) {
 }
 
 function toPublicDevice(row, hasLiveSocket, ownerEmail) {
+  const isPaused = row.paused === 1 || row.status === "paused";
   let effectiveStatus = row.status || "offline";
-  if (row.paused === 1) {
+  if (isPaused) {
     effectiveStatus = "paused";
   } else if (!hasLiveSocket) {
     effectiveStatus = "offline";
@@ -186,17 +187,21 @@ function toPublicDevice(row, hasLiveSocket, ownerEmail) {
     ...(ownerEmail ? { owner_email: ownerEmail } : {}),
     nickname,
     name: nickname,
-    hostname: row.name || nickname,
+    hostname: row.hostname || row.name || nickname,
     status: effectiveStatus,
     os: row.os_info ?? null,
     os_info: row.os_info ?? null,
     cpu_percent: row.cpu_percent ?? null,
+    cpu_count: row.cpu_count ?? null,
     ram_percent: row.ram_percent ?? null,
     ram_used_mb: row.ram_used_mb ?? null,
     ram_total_mb: row.ram_total_mb ?? null,
+    disk_total_gb: row.disk_total_gb ?? null,
+    disk_free_gb: row.disk_free_gb ?? null,
+    uptime_sec: row.uptime_sec ?? null,
     lastSeen: row.last_seen ?? null,
     last_seen: row.last_seen ?? null,
-    paused: row.paused === 1,
+    paused: isPaused,
     created_at: row.created_at,
   };
 }
@@ -247,20 +252,25 @@ export function createAuthDb({
     CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 
     CREATE TABLE IF NOT EXISTS devices (
-      id           TEXT PRIMARY KEY,
-      user_id      TEXT NOT NULL DEFAULT 'system',
-      name         TEXT,
-      nickname     TEXT NOT NULL DEFAULT '',
-      token_hash   TEXT NOT NULL,
-      status       TEXT NOT NULL DEFAULT 'offline',
-      os_info      TEXT,
-      cpu_percent  REAL,
-      ram_percent  REAL,
-      ram_used_mb  REAL,
-      ram_total_mb REAL,
-      last_seen    TEXT,
-      paused       INTEGER NOT NULL DEFAULT 0,
-      created_at   TEXT NOT NULL
+      id            TEXT PRIMARY KEY,
+      user_id       TEXT NOT NULL DEFAULT 'system',
+      name          TEXT,
+      nickname      TEXT NOT NULL DEFAULT '',
+      hostname      TEXT,
+      token_hash    TEXT NOT NULL,
+      status        TEXT NOT NULL DEFAULT 'offline',
+      os_info       TEXT,
+      cpu_percent   REAL,
+      cpu_count     INTEGER,
+      ram_percent   REAL,
+      ram_used_mb   REAL,
+      ram_total_mb  REAL,
+      disk_total_gb REAL,
+      disk_free_gb  REAL,
+      uptime_sec    REAL,
+      last_seen     TEXT,
+      paused        INTEGER NOT NULL DEFAULT 0,
+      created_at    TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id);
@@ -326,6 +336,14 @@ export function createAuthDb({
     CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client_id ON oauth_tokens(client_id);
     CREATE INDEX IF NOT EXISTS idx_oauth_tokens_expires_at ON oauth_tokens(expires_at);
 
+    CREATE TABLE IF NOT EXISTS rate_limits (
+      key      TEXT PRIMARY KEY,
+      count    INTEGER NOT NULL,
+      reset_at INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_rate_limits_reset_at ON rate_limits(reset_at);
+
     INSERT OR IGNORE INTO system_settings (key, value) VALUES ('setup_completed', 'false');
     INSERT OR IGNORE INTO system_settings (key, value) VALUES ('registration_enabled', 'true');
     INSERT OR IGNORE INTO system_settings (key, value) VALUES ('default_max_ram', '85');
@@ -341,6 +359,11 @@ export function createAuthDb({
     `ALTER TABLE users ADD COLUMN mcp_token_enc TEXT`,
     `ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'user'`,
     `ALTER TABLE devices ADD COLUMN nickname TEXT NOT NULL DEFAULT ''`,
+    `ALTER TABLE devices ADD COLUMN hostname TEXT`,
+    `ALTER TABLE devices ADD COLUMN cpu_count INTEGER`,
+    `ALTER TABLE devices ADD COLUMN disk_total_gb REAL`,
+    `ALTER TABLE devices ADD COLUMN disk_free_gb REAL`,
+    `ALTER TABLE devices ADD COLUMN uptime_sec REAL`,
     `ALTER TABLE command_logs ADD COLUMN output TEXT`,
     `ALTER TABLE command_logs ADD COLUMN device_nickname TEXT`,
   ]) {
@@ -396,6 +419,14 @@ export function createAuthDb({
     return String(getAdminKey() || "").trim();
   }
 
+  function verifyAdminKey(candidate) {
+    const clean = String(candidate || "").trim();
+    const configured = configuredAdminKey();
+    if (!clean || !configured) return false;
+    if (!getSetupStatus().initialized) return false;
+    return safeEqualText(clean, configured);
+  }
+
   function countActiveAdmins() {
     const row = db
       .prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin' AND active = 1 AND status = 'active'")
@@ -424,6 +455,54 @@ export function createAuthDb({
       "INSERT INTO sessions (token_hash, user_id, role, created_at, expires_at) VALUES (?, ?, ?, ?, ?)"
     ).run(tokenHash, userId, role, now.toISOString(), expiresAt);
     return { token, expiresAt };
+  }
+
+  function normalizeRateIp(raw) {
+    return String(raw || "unknown").trim().slice(0, 64) || "unknown";
+  }
+
+  function checkRateLimit(key, max) {
+    const nowMs = Date.now();
+    db.prepare("DELETE FROM rate_limits WHERE reset_at <= ?").run(nowMs);
+    const row = db.prepare("SELECT count, reset_at FROM rate_limits WHERE key = ? LIMIT 1").get(key);
+    if (row && Number(row.reset_at) > nowMs && Number(row.count) >= max) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((Number(row.reset_at) - nowMs) / 1000)),
+      };
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  function hitRateLimit(key, max, windowMs) {
+    const nowMs = Date.now();
+    db.prepare("DELETE FROM rate_limits WHERE reset_at <= ?").run(nowMs);
+    const row = db.prepare("SELECT count, reset_at FROM rate_limits WHERE key = ? LIMIT 1").get(key);
+    if (row && Number(row.reset_at) > nowMs) {
+      const nextCount = Number(row.count) + 1;
+      db.prepare("UPDATE rate_limits SET count = ? WHERE key = ?").run(nextCount, key);
+      return {
+        allowed: nextCount <= max,
+        retryAfterSec: Math.max(1, Math.ceil((Number(row.reset_at) - nowMs) / 1000)),
+      };
+    }
+    const resetAt = nowMs + windowMs;
+    db.prepare(
+      `INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?)
+       ON CONFLICT(key) DO UPDATE SET count = 1, reset_at = excluded.reset_at`
+    ).run(key, resetAt);
+    return { allowed: true, retryAfterSec: Math.ceil(windowMs / 1000) };
+  }
+
+  function consumeRateLimit(key, max, windowMs) {
+    const pre = checkRateLimit(key, max);
+    if (!pre.allowed) return pre;
+    hitRateLimit(key, max, windowMs);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  function clearRateLimit(key) {
+    db.prepare("DELETE FROM rate_limits WHERE key = ?").run(key);
   }
 
   function getSetting(key, fallback = "") {
@@ -488,7 +567,18 @@ export function createAuthDb({
     };
   }
 
-  function completeInitialSetup({ email, password }) {
+  function completeInitialSetup({ email, password, clientIp = "unknown" }) {
+    const ip = normalizeRateIp(clientIp);
+    const rl = consumeRateLimit(`setup:ip:${ip}`, 10, 15 * 60_000);
+    if (!rl.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSec: rl.retryAfterSec,
+        message: `Too many setup attempts. Try again in ${rl.retryAfterSec} seconds.`,
+      };
+    }
+
     const emailErr = validateEmail(email);
     if (emailErr) return { ok: false, status: 400, message: emailErr };
     const pwErr = validatePassword(password, 8);
@@ -600,7 +690,7 @@ export function createAuthDb({
     }
   }
 
-  function login({ email, password }) {
+  function login({ email, password, clientIp = "unknown" }) {
     const emailErr = validateEmail(email);
     if (emailErr) return { ok: false, status: 400, message: emailErr };
     if (!String(password || "")) {
@@ -608,9 +698,26 @@ export function createAuthDb({
     }
 
     const cleanEmail = normalizeEmail(email);
+    const ip = normalizeRateIp(clientIp);
+    const ipKey = `login:ip:${ip}`;
+    const acctKey = `login:acct:${cleanEmail}`;
+    const ipCheck = checkRateLimit(ipKey, 15);
+    const acctCheck = checkRateLimit(acctKey, 10);
+    if (!ipCheck.allowed || !acctCheck.allowed) {
+      const retryAfterSec = Math.max(ipCheck.retryAfterSec, acctCheck.retryAfterSec);
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSec,
+        message: `Too many login attempts. Try again in ${retryAfterSec} seconds.`,
+      };
+    }
+
     const userRow = db.prepare("SELECT * FROM users WHERE email = ?").get(cleanEmail);
 
     if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+      hitRateLimit(ipKey, 15, 5 * 60_000);
+      hitRateLimit(acctKey, 10, 5 * 60_000);
       return { ok: false, status: 401, message: "Invalid email or password." };
     }
 
@@ -618,6 +725,8 @@ export function createAuthDb({
       return { ok: false, status: 403, message: "Account is disabled. Contact an administrator." };
     }
 
+    clearRateLimit(ipKey);
+    clearRateLimit(acctKey);
     const now = new Date().toISOString();
     db.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").run(now, now, userRow.id);
     const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(userRow.id);
@@ -632,8 +741,19 @@ export function createAuthDb({
     };
   }
 
-  function loginAdmin({ adminKey, email, password }) {
+  function loginAdmin({ adminKey, email, password, clientIp = "unknown" }) {
+    const ip = normalizeRateIp(clientIp);
     if (typeof adminKey === "string" && adminKey.trim()) {
+      const adminKeyIpKey = `admin_key:ip:${ip}`;
+      const preCheck = checkRateLimit(adminKeyIpKey, 10);
+      if (!preCheck.allowed) {
+        return {
+          ok: false,
+          status: 429,
+          retryAfterSec: preCheck.retryAfterSec,
+          message: `Too many attempts. Try again in ${preCheck.retryAfterSec} seconds.`,
+        };
+      }
       if (!getSetupStatus().initialized) {
         return { ok: false, status: 403, message: "Initial admin setup must be completed first." };
       }
@@ -642,9 +762,11 @@ export function createAuthDb({
         return { ok: false, status: 503, message: "Server ADMIN_KEY is not configured." };
       }
       if (!safeEqualText(adminKey.trim(), configured)) {
+        hitRateLimit(adminKeyIpKey, 10, 5 * 60_000);
         return { ok: false, status: 401, message: "Invalid administrator key." };
       }
 
+      clearRateLimit(adminKeyIpKey);
       const session = createSession("admin-key", "admin");
       return {
         ok: true,
@@ -662,17 +784,37 @@ export function createAuthDb({
     }
 
     const cleanEmail = normalizeEmail(email);
+    const ipKey = `admin_login:ip:${ip}`;
+    const acctKey = `admin_login:acct:${cleanEmail}`;
+    const ipCheck = checkRateLimit(ipKey, 10);
+    const acctCheck = checkRateLimit(acctKey, 8);
+    if (!ipCheck.allowed || !acctCheck.allowed) {
+      const retryAfterSec = Math.max(ipCheck.retryAfterSec, acctCheck.retryAfterSec);
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSec,
+        message: `Too many login attempts. Try again in ${retryAfterSec} seconds.`,
+      };
+    }
+
     const userRow = db.prepare("SELECT * FROM users WHERE email = ?").get(cleanEmail);
     if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+      hitRateLimit(ipKey, 10, 5 * 60_000);
+      hitRateLimit(acctKey, 8, 5 * 60_000);
       return { ok: false, status: 401, message: "Invalid administrator credentials." };
     }
     if (userRow.role !== "admin") {
+      hitRateLimit(ipKey, 10, 5 * 60_000);
+      hitRateLimit(acctKey, 8, 5 * 60_000);
       return { ok: false, status: 403, message: "Administrator privileges required." };
     }
     if (!userRow.active || userRow.status === "suspended") {
       return { ok: false, status: 403, message: "Administrator account is suspended." };
     }
 
+    clearRateLimit(ipKey);
+    clearRateLimit(acctKey);
     const now = new Date().toISOString();
     db.prepare("UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?").run(now, now, userRow.id);
     const updated = db.prepare("SELECT * FROM users WHERE id = ?").get(userRow.id);
@@ -687,7 +829,17 @@ export function createAuthDb({
     };
   }
 
-  function registerUser({ name, email, password }) {
+  function registerUser({ name, email, password, clientIp = "unknown" }) {
+    const ip = normalizeRateIp(clientIp);
+    const rl = consumeRateLimit(`reg:ip:${ip}`, 10, 15 * 60_000);
+    if (!rl.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSec: rl.retryAfterSec,
+        message: `Too many registration attempts. Try again in ${rl.retryAfterSec} seconds.`,
+      };
+    }
     if (!getSetupStatus().initialized) {
       return { ok: false, status: 403, message: "Initial admin setup must be completed first." };
     }
@@ -831,10 +983,12 @@ export function createAuthDb({
       return { ok: false, status: 400, message: "Role must be admin or user." };
     }
 
-    const quota =
-      typeof max_devices === "number" && Number.isFinite(max_devices)
-        ? Math.min(Math.max(Math.floor(max_devices), 0), 500)
-        : 5;
+    const parsedMax = max_devices !== undefined && max_devices !== null && max_devices !== ""
+      ? Number(max_devices)
+      : 5;
+    const quota = Number.isFinite(parsedMax)
+      ? Math.min(Math.max(Math.floor(parsedMax), 0), 500)
+      : 5;
 
     const cleanEmail = normalizeEmail(email);
     const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(cleanEmail);
@@ -1145,16 +1299,31 @@ export function createAuthDb({
     const row = findDevice(deviceId);
     if (!row) return;
     const now = new Date().toISOString();
-    const rawState = String(msg.agent_state || msg.state || "online").toLowerCase();
-    const agentPaused = msg.paused === true || rawState === "paused";
+    const rawState = String(msg.agent_state || msg.state || "").toLowerCase();
+    const nextPaused =
+      typeof msg.paused === "boolean"
+        ? msg.paused
+          ? 1
+          : 0
+        : rawState === "paused"
+          ? 1
+          : rawState === "online" || rawState === "degraded"
+            ? 0
+            : row.paused === 1
+              ? 1
+              : 0;
     const normalizedState =
-      row.paused === 1 || agentPaused
+      nextPaused === 1
         ? "paused"
         : rawState === "degraded"
           ? "degraded"
           : "online";
 
     const cpu = typeof msg.cpu_percent === "number" ? msg.cpu_percent : null;
+    const cpuCount =
+      typeof msg.cpu_count === "number" && Number.isFinite(msg.cpu_count)
+        ? Math.round(msg.cpu_count)
+        : null;
     const ram =
       typeof msg.ram_percent === "number"
         ? msg.ram_percent
@@ -1163,17 +1332,46 @@ export function createAuthDb({
           : null;
     const ramUsed = typeof msg.ram_used_mb === "number" ? msg.ram_used_mb : null;
     const ramTotal = typeof msg.ram_total_mb === "number" ? msg.ram_total_mb : null;
+    const diskTotal = typeof msg.disk_total_gb === "number" ? msg.disk_total_gb : null;
+    const diskFree = typeof msg.disk_free_gb === "number" ? msg.disk_free_gb : null;
+    const uptimeSec = typeof msg.uptime_sec === "number" ? msg.uptime_sec : null;
+    const hostname =
+      typeof msg.hostname === "string" && msg.hostname.trim() ? msg.hostname.trim() : null;
+    const osInfo =
+      typeof msg.os_info === "string" && msg.os_info.trim() ? msg.os_info.trim() : null;
 
     db.prepare(
       `UPDATE devices
        SET status = ?,
+           paused = ?,
+           hostname = COALESCE(?, hostname),
+           os_info = COALESCE(?, os_info),
            cpu_percent = COALESCE(?, cpu_percent),
+           cpu_count = COALESCE(?, cpu_count),
            ram_percent = COALESCE(?, ram_percent),
            ram_used_mb = COALESCE(?, ram_used_mb),
            ram_total_mb = COALESCE(?, ram_total_mb),
+           disk_total_gb = COALESCE(?, disk_total_gb),
+           disk_free_gb = COALESCE(?, disk_free_gb),
+           uptime_sec = COALESCE(?, uptime_sec),
            last_seen = ?
        WHERE id = ?`
-    ).run(normalizedState, cpu, ram, ramUsed, ramTotal, now, deviceId);
+    ).run(
+      normalizedState,
+      nextPaused,
+      hostname,
+      osInfo,
+      cpu,
+      cpuCount,
+      ram,
+      ramUsed,
+      ramTotal,
+      diskTotal,
+      diskFree,
+      uptimeSec,
+      now,
+      deviceId
+    );
   }
 
   function listUserDevices(userId, hasLiveSocketFn = () => false) {
@@ -1189,8 +1387,23 @@ export function createAuthDb({
   }
 
   function registerUserDevice({ userId, id, name, nickname }) {
-    const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(userId);
-    const maxDevices = owner ? Number(owner.max_devices ?? 5) : 5;
+    const cleanUserId = String(userId || "").trim();
+    if (!cleanUserId || cleanUserId === "admin-key") {
+      return {
+        ok: false,
+        status: 403,
+        body: { ok: false, message: "Workspace requires a registered user or admin email account." },
+      };
+    }
+    const owner = db.prepare("SELECT * FROM users WHERE id = ? LIMIT 1").get(cleanUserId);
+    if (!owner) {
+      return {
+        ok: false,
+        status: 404,
+        body: { ok: false, message: "User account not found." },
+      };
+    }
+    const maxDevices = Number(owner.max_devices ?? 5);
 
     const countRow = db
       .prepare("SELECT COUNT(*) AS cnt FROM devices WHERE user_id = ?")
@@ -1526,6 +1739,7 @@ export function createAuthDb({
           status: r.status,
           ok: r.status === "ok",
           duration_ms: r.duration_ms,
+          error_message: r.error_message ?? null,
           message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
           output: r.output || r.error_message || "",
         };
@@ -1537,11 +1751,15 @@ export function createAuthDb({
     const totalUsers = Number(db.prepare("SELECT COUNT(*) AS cnt FROM users").get()?.cnt || 0);
     const devices = db.prepare("SELECT * FROM devices").all();
     let activeAgents = 0;
+    let degradedAgents = 0;
     for (const d of devices) {
       if (d.paused !== 1 && hasLiveSocketFn(d.id)) {
         const ageMs = d.last_seen ? Date.now() - Date.parse(d.last_seen) : 0;
         if (Number.isNaN(ageMs) || ageMs <= HEARTBEAT_STALE_MS) {
           activeAgents += 1;
+          if (d.status === "degraded") {
+            degradedAgents += 1;
+          }
         }
       }
     }
@@ -1553,7 +1771,7 @@ export function createAuthDb({
         active_agents: activeAgents,
         total_devices: devices.length,
         total_calls: totalCalls,
-        system_health: "healthy",
+        system_health: degradedAgents > 0 ? "degraded" : "healthy",
       },
     };
   }
@@ -1645,6 +1863,7 @@ export function createAuthDb({
           status: r.status,
           ok: r.status === "ok",
           duration_ms: r.duration_ms,
+          error_message: r.error_message ?? null,
           message: r.error_message || (r.status === "ok" ? "Completed." : r.status),
           output: r.output || r.error_message || "",
         };
@@ -1659,16 +1878,19 @@ export function createAuthDb({
         body.registration_enabled === false || body.registration_enabled === "false" ? "false" : "true"
       );
     }
-    if (body.default_max_ram !== undefined) {
-      const n = Math.min(Math.max(Number(body.default_max_ram) || 85, 50), 99);
+    if (body.default_max_ram !== undefined && body.default_max_ram !== "") {
+      const raw = Number(body.default_max_ram);
+      const n = Number.isFinite(raw) ? Math.min(Math.max(Math.round(raw), 50), 99) : 85;
       setSetting("default_max_ram", String(n));
     }
-    if (body.default_max_cpu !== undefined) {
-      const n = Math.min(Math.max(Number(body.default_max_cpu) || 90, 50), 99);
+    if (body.default_max_cpu !== undefined && body.default_max_cpu !== "") {
+      const raw = Number(body.default_max_cpu);
+      const n = Number.isFinite(raw) ? Math.min(Math.max(Math.round(raw), 50), 99) : 90;
       setSetting("default_max_cpu", String(n));
     }
-    if (body.default_timeout_sec !== undefined) {
-      const n = Math.min(Math.max(Number(body.default_timeout_sec) || 15, 5), 30);
+    if (body.default_timeout_sec !== undefined && body.default_timeout_sec !== "") {
+      const raw = Number(body.default_timeout_sec);
+      const n = Number.isFinite(raw) ? Math.min(Math.max(Math.round(raw), 1), 30) : 15;
       setSetting("default_timeout_sec", String(n));
     }
     return {
@@ -1683,11 +1905,11 @@ export function createAuthDb({
   // ---------------------------------------------------------------------------
 
   function generateMcpSecretNode(authMode, authType) {
-    if (authMode === "no_auth") return `axn_${crypto.randomBytes(24).toString("hex")}`;
+    if (authMode === "no_auth") return `s_${crypto.randomBytes(24).toString("hex")}`;
     if (authType === "oauth2") return `axs_${crypto.randomBytes(24).toString("hex")}`;
-    if (authType === "api_key") return `axk_${crypto.randomBytes(24).toString("hex")}`;
-    if (authType === "query_token") return `axq_${crypto.randomBytes(24).toString("hex")}`;
-    return `axb_${crypto.randomBytes(24).toString("hex")}`;
+    if (authType === "api_key") return `axm_k_${crypto.randomBytes(24).toString("hex")}`;
+    if (authType === "query_token") return `axm_q_${crypto.randomBytes(24).toString("hex")}`;
+    return `axm_b_${crypto.randomBytes(24).toString("hex")}`;
   }
 
   function toPublicMcpClientNode(row) {
@@ -2155,6 +2377,7 @@ export function createAuthDb({
     redirect_uris,
     userId = "",
     token_endpoint_auth_method = "client_secret_post",
+    clientIp = "unknown",
   } = {}) {
     const rawName = String(client_name || "Dynamic MCP Client").trim().slice(0, 64);
     const cleanName = rawName.length >= 2 ? rawName : "MCP Client";
@@ -2179,6 +2402,18 @@ export function createAuthDb({
 
     const cleanUserId = String(userId || "").trim();
     if (!cleanUserId) {
+      const rl = consumeRateLimit(`dcr:ip:${normalizeRateIp(clientIp)}`, 20, 15 * 60_000);
+      if (!rl.allowed) {
+        return {
+          status: 429,
+          retryAfterSec: rl.retryAfterSec,
+          body: {
+            error: "too_many_requests",
+            error_description: "Too many dynamic client registration requests. Try again later.",
+          },
+        };
+      }
+
       // Prune stale unbound anonymous DCR rows older than 24 hours
       const staleCutoff = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
       db.prepare(
@@ -2326,12 +2561,12 @@ export function createAuthDb({
         message: "OAuth client belongs to another user.",
       };
     }
-    if (!client.secret_hash && !challenge) {
+    if (!challenge) {
       return {
         ok: false,
         status: 400,
         error: "invalid_request",
-        message: "PKCE code_challenge is required for public OAuth clients.",
+        message: "PKCE code_challenge is required.",
       };
     }
 
@@ -2389,7 +2624,20 @@ export function createAuthDb({
     client_secret,
     code_verifier,
     refresh_token,
+    clientIp = "unknown",
   } = {}) {
+    const rl = consumeRateLimit(`oauth_token:ip:${normalizeRateIp(clientIp)}`, 60, 5 * 60_000);
+    if (!rl.allowed) {
+      return {
+        status: 429,
+        retryAfterSec: rl.retryAfterSec,
+        body: {
+          error: "too_many_requests",
+          error_description: `Too many token requests. Try again in ${rl.retryAfterSec} seconds.`,
+        },
+      };
+    }
+
     const grantType = String(grant_type || "").trim();
     const cid = String(client_id || "").trim();
     const secret = String(client_secret || "").trim();
@@ -2457,10 +2705,10 @@ export function createAuthDb({
       // Single-use code consumption
       db.prepare("DELETE FROM oauth_tokens WHERE code_or_token_hash = ?").run(codeHash);
 
-      if (cid && tok.client_id !== cid) {
+      if (!cid || tok.client_id !== cid) {
         return {
           status: 400,
-          body: { error: "invalid_grant", error_description: "client_id mismatch." },
+          body: { error: "invalid_grant", error_description: "client_id is required and must match authorization request." },
         };
       }
       if (tok.redirect_uri && tok.redirect_uri !== ruri) {
@@ -2481,11 +2729,19 @@ export function createAuthDb({
         };
       }
       const isConfidential = Boolean(client.secret_hash);
-      if (isConfidential && secret && !safeEqualText(sha256Hex(secret), client.secret_hash)) {
-        return {
-          status: 401,
-          body: { error: "invalid_client", error_description: "Invalid client_secret." },
-        };
+      if (isConfidential) {
+        if (!secret) {
+          return {
+            status: 401,
+            body: { error: "invalid_client", error_description: "client_secret is required for confidential OAuth clients." },
+          };
+        }
+        if (!safeEqualText(sha256Hex(secret), client.secret_hash)) {
+          return {
+            status: 401,
+            body: { error: "invalid_client", error_description: "Invalid client_secret." },
+          };
+        }
       }
       if (tok.code_challenge) {
         if (!verifyPkceNode(verifier, tok.code_challenge, tok.code_challenge_method || "S256")) {
@@ -2497,12 +2753,12 @@ export function createAuthDb({
             },
           };
         }
-      } else if (!isConfidential || !secret) {
+      } else {
         return {
-          status: 401,
+          status: 400,
           body: {
-            error: "invalid_client",
-            error_description: "PKCE code_challenge or client_secret is required.",
+            error: "invalid_grant",
+            error_description: "PKCE code_challenge is required.",
           },
         };
       }
@@ -2633,6 +2889,7 @@ export function createAuthDb({
     login,
     loginAdmin,
     registerUser,
+    verifyAdminKey,
     verifySession,
     revokeSession,
     changeOwnPassword,

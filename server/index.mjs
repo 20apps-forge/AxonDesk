@@ -10,6 +10,7 @@ import {
   extractBearer,
   extractToken,
   getAllowedOrigin,
+  resolvePublicOrigin,
   verifySameOriginOrHeader,
 } from "./authRoutes.mjs";
 import { createAgentBroker } from "./wsAgent.mjs";
@@ -125,6 +126,12 @@ export function createProductionApp({
       if (!user) {
         return c.json({ ok: false, message: "User authentication required." }, 401);
       }
+      if (user.id === "admin-key") {
+        return c.json(
+          { ok: false, message: "Workspace requires a registered user or admin email account." },
+          403
+        );
+      }
     }
 
     if (p.startsWith("/api/admin")) {
@@ -144,7 +151,7 @@ export function createProductionApp({
         if (!check.ok) {
           const status = check.status || 401;
           if (status === 401) {
-            const origin = new URL(c.req.url).origin;
+            const origin = resolvePublicOrigin(c);
             c.header(
               "WWW-Authenticate",
               `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`
@@ -223,7 +230,9 @@ export function createProductionApp({
   });
 
   app.get("*", async (c) => {
-    if (!fs.existsSync(distDir)) {
+    try {
+      await fs.promises.access(distDir);
+    } catch {
       return c.text("Production bundle not found. Run `npm run build` first.", 503);
     }
 
@@ -232,32 +241,60 @@ export function createProductionApp({
     const candidate = path.resolve(distDir, normalized);
     const insideDist = candidate === distDir || candidate.startsWith(distDir + path.sep);
 
-    if (insideDist && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      const ext = path.extname(candidate).toLowerCase();
-      const contentType = MIME_TYPES[ext] || "application/octet-stream";
-      const body = fs.readFileSync(candidate);
-      const cache = candidate.includes(`${path.sep}assets${path.sep}`)
-        ? "public, max-age=31536000, immutable"
-        : "no-cache";
-      return new Response(body, {
-        status: 200,
-        headers: {
-          "Content-Type": contentType,
-          "Cache-Control": cache,
-        },
-      });
+    if (insideDist) {
+      const stat = await fs.promises.stat(candidate).catch(() => null);
+      if (stat && stat.isFile()) {
+        const ext = path.extname(candidate).toLowerCase();
+        const contentType = MIME_TYPES[ext] || "application/octet-stream";
+        const etag = `W/"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+        const ifNoneMatch = (c.req.header("if-none-match") || "").trim();
+        const cache = candidate.includes(`${path.sep}assets${path.sep}`)
+          ? "public, max-age=31536000, immutable"
+          : "no-cache";
+        if (ifNoneMatch && ifNoneMatch === etag) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              ETag: etag,
+              "Cache-Control": cache,
+            },
+          });
+        }
+        const body = await fs.promises.readFile(candidate);
+        return new Response(body, {
+          status: 200,
+          headers: {
+            "Content-Type": contentType,
+            "Cache-Control": cache,
+            ETag: etag,
+          },
+        });
+      }
     }
 
     const indexFile = path.join(distDir, "index.html");
-    if (!fs.existsSync(indexFile)) {
+    const indexStat = await fs.promises.stat(indexFile).catch(() => null);
+    if (!indexStat || !indexStat.isFile()) {
       return c.text("index.html not found in hub/dist.", 503);
     }
-    const html = fs.readFileSync(indexFile, "utf-8");
+    const indexEtag = `W/"${indexStat.size.toString(16)}-${Math.floor(indexStat.mtimeMs).toString(16)}"`;
+    const ifNoneMatch = (c.req.header("if-none-match") || "").trim();
+    if (ifNoneMatch && ifNoneMatch === indexEtag) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: indexEtag,
+          "Cache-Control": "no-cache",
+        },
+      });
+    }
+    const html = await fs.promises.readFile(indexFile, "utf-8");
     return new Response(html, {
       status: 200,
       headers: {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-cache",
+        ETag: indexEtag,
       },
     });
   });
@@ -276,4 +313,35 @@ if (isEntrypoint) {
     console.log(`AxonDesk production server listening on http://0.0.0.0:${info.port}`);
   });
   broker.attachToServer(httpServer);
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down AxonDesk production server...`);
+    try {
+      broker.shutdown?.();
+    } catch {
+      /* ignore */
+    }
+    httpServer.close(() => {
+      try {
+        authDb.close?.();
+      } catch {
+        /* ignore */
+      }
+      process.exit(0);
+    });
+    setTimeout(() => {
+      try {
+        authDb.close?.();
+      } catch {
+        /* ignore */
+      }
+      process.exit(0);
+    }, 3000).unref?.();
+  };
+
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 }

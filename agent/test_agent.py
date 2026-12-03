@@ -685,6 +685,266 @@ class ToolsAndProtocolTests(unittest.TestCase):
         self.assertNotIn("big-1", self.tools._transfers)
         self.assertFalse(dest.exists())
 
+    def test_local_pause_immediate_heartbeat_and_push_pull_sha256(self) -> None:
+        import hashlib
+
+        # BUG-07: toggling pause locally while connected schedules an immediate heartbeat frame
+        ag = agent_mod.AxonAgent(self.cfg, config_path=self.root / "config.json")
+        sent_frames: list[dict] = []
+
+        class CaptureWs:
+            async def send(self, raw: str) -> None:
+                sent_frames.append(json.loads(raw))
+
+        async def _verify_pause_heartbeat() -> None:
+            ag._loop = asyncio.get_running_loop()
+            ag._ws = CaptureWs()
+            ag.toggle_pause()
+            await asyncio.sleep(0.02)
+            ag.toggle_pause()
+            await asyncio.sleep(0.02)
+
+        asyncio.run(_verify_pause_heartbeat())
+        self.assertEqual(len(sent_frames), 2)
+        self.assertEqual(sent_frames[0]["type"], "heartbeat")
+        self.assertTrue(sent_frames[0]["paused"])
+        self.assertEqual(sent_frames[0]["agent_state"], "paused")
+        self.assertEqual(sent_frames[1]["type"], "heartbeat")
+        self.assertFalse(sent_frames[1]["paused"])
+        self.assertEqual(sent_frames[1]["agent_state"], "online")
+
+        # BUG-14 (push SHA-256): valid checksum succeeds, mismatched checksum is rejected without writing
+        payload = b"Verified SHA-256 payload across chunks!" * 20
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        b64 = base64.b64encode(payload).decode("ascii")
+        corrupt_dest = self.root / "corrupt.bin"
+        bad_ack = self.tools.handle_file_chunk({
+            "type": "file_chunk",
+            "op": "push",
+            "transfer_id": "sha-bad",
+            "seq": 0,
+            "total": 1,
+            "name": "corrupt.bin",
+            "remote_path": str(corrupt_dest),
+            "data": b64,
+            "sha256": "0" * 64,
+        })
+        self.assertFalse(bad_ack["ok"])
+        self.assertIn("FileCorruptError", bad_ack["error"])
+        self.assertFalse(corrupt_dest.exists())
+
+        good_dest = self.root / "verified.bin"
+        good_ack = self.tools.handle_file_chunk({
+            "type": "file_chunk",
+            "op": "push",
+            "transfer_id": "sha-ok",
+            "seq": 0,
+            "total": 1,
+            "name": "verified.bin",
+            "remote_path": str(good_dest),
+            "data": b64,
+            "sha256": expected_sha,
+        })
+        self.assertTrue(good_ack["ok"])
+        self.assertEqual(good_ack["result"]["sha256"], expected_sha)
+        self.assertEqual(good_dest.read_bytes(), payload)
+
+        # BUG-14 (pull op="pull"): multi-chunk pull returns base64 slices + exact sha256
+        pull_ack0 = self.tools.handle_file_chunk({
+            "type": "file_chunk",
+            "op": "pull",
+            "transfer_id": "pull-1",
+            "request_id": "pull-1:0",
+            "seq": 0,
+            "remote_path": str(good_dest),
+            "chunk_size": 1024,
+        })
+        self.assertTrue(pull_ack0["ok"])
+        self.assertEqual(pull_ack0["result"]["sha256"], expected_sha)
+        self.assertEqual(pull_ack0["result"]["size"], len(payload))
+        total_pull_chunks = pull_ack0["result"]["total"]
+        collected_b64 = [pull_ack0["result"]["data"]]
+        for seq in range(1, total_pull_chunks):
+            next_ack = self.tools.handle_file_chunk({
+                "type": "file_chunk",
+                "op": "pull",
+                "transfer_id": "pull-1",
+                "request_id": f"pull-1:{seq}",
+                "seq": seq,
+                "remote_path": str(good_dest),
+                "chunk_size": 1024,
+            })
+            self.assertTrue(next_ack["ok"])
+            collected_b64.append(next_ack["result"]["data"])
+        pulled_bytes = base64.b64decode("".join(collected_b64))
+        self.assertEqual(pulled_bytes, payload)
+
+    def test_phase03_sustained_circuit_breaker_and_30s_cooldown_recovery(self) -> None:
+        # BUG-11: 10s sustained breach trips breaker and latches for 30s healthy cooldown
+        gr_sustained = HardwareGuardrails({
+            **self.cfg,
+            "max_ram_percent": 85.0,
+            "max_cpu_percent": 90.0,
+            "circuit_sustained_sec": 10.0,
+            "circuit_cooldown_sec": 30.0,
+            "circuit_require_sustained": True,
+        })
+        breaker = gr_sustained.breaker
+        t0 = 1000.0
+
+        with patch.object(guardrails, "psutil", _fake_psutil(cpu_pct=95.0, ram_pct=50.0)):
+            # Transient spike at t=0s and t=5s (< 10s sustained) is allowed when require_sustained=True
+            ok0, _, _ = breaker.check(now=t0)
+            ok5, _, _ = breaker.check(now=t0 + 5.0)
+            self.assertTrue(ok0)
+            self.assertTrue(ok5)
+            self.assertFalse(breaker.tripped)
+
+            # At t=10.5s (>= 10s sustained), breaker trips
+            ok10, msg10, _ = breaker.check(now=t0 + 10.5)
+            self.assertFalse(ok10)
+            self.assertTrue(breaker.tripped)
+            self.assertIn("CircuitBreakerTriggered:", msg10)
+
+        # Even after CPU drops back to 20%, breaker remains tripped during the 30s cooldown
+        with patch.object(guardrails, "psutil", _fake_psutil(cpu_pct=20.0, ram_pct=40.0)):
+            ok_cool_start, msg_cool_start, _ = breaker.check(now=t0 + 11.0)
+            self.assertFalse(ok_cool_start)
+            self.assertTrue(breaker.tripped)
+            self.assertIn("Agent busy: resource threshold exceeded", msg_cool_start)
+
+            ok_cool_mid, msg_cool_mid, _ = breaker.check(now=t0 + 35.0)
+            self.assertFalse(ok_cool_mid)
+            self.assertIn("Agent busy: resource threshold exceeded", msg_cool_mid)
+
+            # After 30.0s of continuous healthy samples (11.0 + 30.0 = 41.0), breaker auto-recovers
+            ok_recovered, msg_recovered, _ = breaker.check(now=t0 + 41.1)
+            self.assertTrue(ok_recovered)
+            self.assertEqual(msg_recovered, "")
+            self.assertFalse(breaker.tripped)
+
+        # Also verify list_directory, delete_path, and handle_file_chunk (push) enforce CircuitBreaker
+        gr_strict = HardwareGuardrails({**self.cfg, "max_ram_percent": 85.0, "max_cpu_percent": 90.0})
+        tools_strict = ToolExecutor(self.cfg, gr_strict)
+        sample_file = self.root / "to_delete.txt"
+        sample_file.write_text("keep", encoding="utf-8")
+        with patch.object(guardrails, "psutil", _fake_psutil(cpu_pct=96.0, ram_pct=40.0)):
+            list_res = tools_strict.list_directory({"path": str(self.root)})
+            self.assertFalse(list_res["ok"])
+            self.assertIn("CircuitBreakerTriggered:", list_res["error"])
+
+            del_res = tools_strict.delete_path({"path": str(sample_file)})
+            self.assertFalse(del_res["ok"])
+            self.assertIn("CircuitBreakerTriggered:", del_res["error"])
+            self.assertTrue(sample_file.exists())
+
+            push_res = tools_strict.handle_file_chunk({
+                "type": "file_chunk",
+                "op": "push",
+                "transfer_id": "cb-push",
+                "seq": 0,
+                "total": 1,
+                "name": "blocked.bin",
+                "remote_path": str(self.root / "blocked.bin"),
+                "data": base64.b64encode(b"123").decode("ascii"),
+            })
+            self.assertFalse(push_res["ok"])
+            self.assertIn("CircuitBreakerTriggered:", push_res["error"])
+
+    def test_phase03_non_blocking_busy_lock_and_async_offloading(self) -> None:
+        # BUG-10 & BUG-12: concurrent tool_request or file_chunk while task is in progress returns immediate busy error
+        async def _verify_busy_rejection() -> None:
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            orig_read = self.tools.read_file
+
+            def slow_read(args: dict) -> dict:
+                entered_loop.call_soon_threadsafe(entered.set)
+                # Wait briefly on worker thread while concurrent requests arrive on event loop
+                time.sleep(0.15)
+                return orig_read(args)
+
+            entered_loop = asyncio.get_running_loop()
+            f_path = self.root / "busy_test.txt"
+            f_path.write_text("hello busy lock", encoding="utf-8")
+
+            with patch.object(self.tools, "read_file", side_effect=slow_read):
+                t1 = asyncio.create_task(
+                    self.tools.handle_tool_request(
+                        {"request_id": "req-slow", "tool": "read_file", "args": {"path": str(f_path)}}
+                    )
+                )
+                await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+                # Second concurrent tool request must reject immediately without waiting
+                t0 = time.monotonic()
+                r2 = await self.tools.handle_tool_request(
+                    {"request_id": "req-fast-reject", "tool": "list_directory", "args": {"path": str(self.root)}}
+                )
+                reject_ms = (time.monotonic() - t0) * 1000.0
+                self.assertFalse(r2["ok"])
+                self.assertEqual(r2["error"], "Agent busy: task in progress")
+                self.assertLess(reject_ms, 50.0)
+
+                # Concurrent file_chunk_async also rejects immediately when busy
+                chunk_reject = await self.tools.handle_file_chunk_async({
+                    "type": "file_chunk",
+                    "transfer_id": "busy-tr",
+                    "seq": 0,
+                    "total": 1,
+                    "name": "b.txt",
+                    "remote_path": str(self.root / "b.txt"),
+                    "data": base64.b64encode(b"x").decode("ascii"),
+                })
+                self.assertFalse(chunk_reject["ok"])
+                self.assertEqual(chunk_reject["error"], "Agent busy: task in progress")
+
+                r1 = await t1
+                self.assertTrue(r1["ok"])
+
+        asyncio.run(_verify_busy_rejection())
+
+    def test_phase03_strict_base64_int_parsing_tray_timing_and_build_pins(self) -> None:
+        # BUG-13: strict base64 validation rejects non-base64 garbage
+        bad_b64_res = asyncio.run(
+            self.tools.handle_tool_request({
+                "request_id": "bad-b64",
+                "tool": "write_file",
+                "args": {"path": str(self.root / "bad.bin"), "content_base64": "%%%NOT_BASE64%%%"},
+            })
+        )
+        self.assertFalse(bad_b64_res["ok"])
+        self.assertIn("InvalidBase64:", bad_b64_res["error"])
+
+        # BUG-13: safe _parse_int rejects non-numeric offset/depth with InvalidParameter
+        bad_int_res = asyncio.run(
+            self.tools.handle_tool_request({
+                "request_id": "bad-int",
+                "tool": "list_directory",
+                "args": {"path": str(self.root), "depth": "not-an-int"},
+            })
+        )
+        self.assertFalse(bad_int_res["ok"])
+        self.assertIn("InvalidParameter:", bad_int_res["error"])
+
+        # BUG-13: binary message directs user to file_transfer
+        bin_file = self.root / "late_binary.bin"
+        # 10 KB of ASCII text followed by NUL binary bytes (caught by 64 KB READ_PROBE_BYTES)
+        bin_file.write_bytes((b"A" * 10_240) + b"\x00\xff\xfe")
+        bin_res = self.tools.read_file({"path": str(bin_file)})
+        self.assertFalse(bin_res["ok"])
+        self.assertIn("Binary file not supported by read_file; use file_transfer", bin_res["error"])
+
+        # BUG-24: verify requirements.txt upper bounds and build.bat metadata flags
+        req_text = (AGENT_DIR / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("websockets>=12.0,<15.0", req_text)
+        self.assertIn("psutil>=5.9.0,<7.0.0", req_text)
+        build_text = (AGENT_DIR / "build.bat").read_text(encoding="utf-8")
+        self.assertIn("--assume-yes-for-downloads", build_text)
+        self.assertIn("--windows-product-name=\"AxonDesk Agent\"", build_text)
+
 
 if __name__ == "__main__":
     unittest.main()
+

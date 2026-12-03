@@ -149,9 +149,11 @@ export function Navbar({
 
         {tier === "admin" && (
           <>
-            <Link to="/users/dashboard" className="btn btn--secondary btn--sm">
-              Workspace
-            </Link>
+            {user?.id !== "admin-key" && (
+              <Link to="/users/dashboard" className="btn btn--secondary btn--sm">
+                Workspace
+              </Link>
+            )}
             {user && (
               <button type="button" className="icon-btn" onClick={handleLogout} aria-label="Sign out">
                 <Icon name="logout" size={16} />

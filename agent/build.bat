@@ -16,6 +16,11 @@ python -m nuitka ^
     --onefile ^
     --assume-yes-for-downloads ^
     --windows-console-mode=disable ^
+    --windows-company-name="AxonDesk" ^
+    --windows-product-name="AxonDesk Agent" ^
+    --windows-file-version=1.0.0.0 ^
+    --windows-product-version=1.0.0.0 ^
+    --windows-file-description="AxonDesk Lightweight Remote MCP Agent" ^
     --include-package=websockets ^
     --include-package=psutil ^
     --include-package=pystray ^

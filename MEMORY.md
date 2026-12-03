@@ -7,7 +7,7 @@ Persistent context for all agents working on this repo. Read `AGENTS.md`, `proje
 - **Name:** AxonDesk
 - **Purpose:** Remote management hub for Windows PCs — compact PWA dashboard + MCP-accessible desktop agent.
 - **Architecture:**
-  - Edge Hub: **Cloudflare Workers + SQLite-backed Durable Objects** (`hub/worker/`, Hono router, class `AxonHubDO`).
+  - Edge Hub: **Cloudflare Pages Functions + SQLite-backed Durable Objects** (`hub/functions/`, `hub/do-worker/src/index.ts`, Hono router, class `AxonHubDO`) & standalone Node server (`server/`).
   - Dashboard: React + Vite PWA in `hub/src` (component-driven, zero page CSS).
   - Desktop Agent: **Python packaged with Nuitka** → `AxonDesk.exe` (`agent/`), WSS client with hardware guardrails.
 
@@ -25,9 +25,10 @@ Persistent context for all agents working on this repo. Read `AGENTS.md`, `proje
 | Baseline Freeze | Forensic audit complete; verified architecture, test status, and known gaps frozen in `project/BASELINE.md` | ✅ Complete |
 | Initial Setup Gate | Atomic `/setup` first-time admin flow (`setup-status`, `/setup`, `SetupGuard`, `AdminSetupPage.jsx`) locking `/` until first admin is created | ✅ Complete |
 | Public Product Landing | Desktop Commander-style landing page at `/` (Navbar jump links, 2-col Hero + live AI-to-PC terminal showcase, Supported MCP Clients, 3x2 Capabilities, 3-step Quickstart, Guardrails, clean Footer; zero `Demo` badge or `/admin/*` links on `/`) | ✅ Complete |
-| Desktop Agent (`agent/`) | Modular hardware-guarded Python WSS agent (`agent.py`, `guardrails.py`, `tools.py`, `tray.py`), 100% `AxonHubDO` protocol aligned, Nuitka `build.bat` (`AxonDesk.exe`), and `test_agent.py` (13/13 tests passing) | ✅ Complete |
+| Desktop Agent (`agent/`) | Modular hardware-guarded Python WSS agent (`agent.py`, `guardrails.py`, `tools.py`, `tray.py`), 100% `AxonHubDO` protocol aligned, Nuitka `build.bat` (`AxonDesk.exe`), and `test_agent.py` (22/22 mock-WS tests passing) | ✅ Complete |
 | Multi-Device Nicknames & Unified MCP Hub | Per-user unique device nicknames (Add/Inline Edit/Save via `PATCH /api/users/devices/:id`), personal Unified Multi-Device MCP endpoint (`/mcp/hub` + `GET/POST /api/users/mcp-hub[/rotate]`), `list_devices` tool + nickname-routed tool calls across DO, Pages Functions, Node server, and compact UI | ✅ Complete |
 | Universal Multi-Auth MCP Settings & OAuth 2.0 | `/users/mcp-settings` Client Manager + all 5 auth modes (`No Auth` `/mcp/c/:clientId/:secretSlug`, `Bearer`, `OAuth 2.0` PKCE/RFC 9728/8414/7591, `API Key`, `Query Token`), one-time credentials + copyable ChatGPT/Claude/Cursor/VS Code configs, rotate/revoke/delete, full DO + Pages Functions + Node parity | ✅ Complete |
+| Cycle 3 Hardening (Baseline v4) | All 24 verified forensic bugs (`BUG-01`..`BUG-24`) resolved across 5 sequential Scope-Locked phases (`notes/2026-12-03-015..021`): Phase 01 (`BUG-01`..`BUG-06`), Phase 02 (`BUG-07`..`BUG-09`, `BUG-14`, `BUG-18`), Phase 03 (`BUG-10`..`BUG-13`, `BUG-24`), Phase 04 (`BUG-15`..`BUG-17`, `BUG-19`) & Phase 05 (`BUG-20`..`BUG-23` + Doc Sync) (`55/55` tests PASS) | ✅ Complete (5 / 5 Phases) |
 
 ## Locked UI rules (summary — full contract in `project/UI_DESIGN_SYSTEM.md`)
 

@@ -1590,12 +1590,27 @@ test("Phase 03 Parity & WS Hardening: Admin Resume, Local Pause, DB Cascades, Fa
     assert.equal(delUserRes.status, 200);
     assert.equal(authDb.listUserLogs(p3User.id).logs.length, 0);
 
-    // 8. AUDIT-18: Missing owner fallback max_devices is 5 (not 100)
+    // 8. BUG-02 & AUDIT-18: Orphan/missing owner and admin-key cannot register devices; registered user obeys max_devices=5
+    const adminKeyDev = authDb.registerUserDevice({ userId: "admin-key", id: "admin-key-dev", nickname: "AdminKeyDev" });
+    assert.equal(adminKeyDev.ok, false);
+    assert.equal(adminKeyDev.status, 403);
+
+    const ghostDev = authDb.registerUserDevice({ userId: "ghost-user-quota", id: "ghost-dev-0", nickname: "Ghost-0" });
+    assert.equal(ghostDev.ok, false);
+    assert.equal(ghostDev.status, 404);
+
+    const quotaReg = await app.request("http://localhost/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+      body: JSON.stringify({ name: "Quota User", email: "quota@example.com", password: "UserPass#2026" }),
+    });
+    assert.equal(quotaReg.status, 201);
+    const { user: quotaUser } = await quotaReg.json();
     for (let i = 0; i < 5; i++) {
-      const r = authDb.registerUserDevice({ userId: "ghost-user-quota", id: `ghost-dev-${i}`, nickname: `Ghost-${i}` });
+      const r = authDb.registerUserDevice({ userId: quotaUser.id, id: `quota-dev-${i}`, nickname: `Quota-${i}` });
       assert.equal(r.ok, true);
     }
-    const sixth = authDb.registerUserDevice({ userId: "ghost-user-quota", id: "ghost-dev-5", nickname: "Ghost-5" });
+    const sixth = authDb.registerUserDevice({ userId: quotaUser.id, id: "quota-dev-5", nickname: "Quota-5" });
     assert.equal(sixth.ok, false);
     assert.equal(sixth.status, 403);
   } finally {
@@ -1605,5 +1620,798 @@ test("Phase 03 Parity & WS Hardening: Admin Resume, Local Pause, DB Cascades, Fa
   }
 });
 
+test("Phase 01 Security: BUG-01..BUG-06 (confidential secret, admin-key isolation, PKCE, SQLite rate limits, proxy origin)", async () => {
+  const authDb = createAuthDb({ dbPath: ":memory:", getAdminKey: () => "Phase01-BreakGlass-Key" });
+  const broker = createAgentBroker(authDb);
+  const app = createProductionApp({ authDb, broker, getAdminKey: () => "Phase01-BreakGlass-Key" });
 
+  try {
+    // Setup & create regular user
+    const setupRes = await app.request("http://localhost/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+      body: JSON.stringify({ email: "p1admin@example.com", password: "AdminPass#2026" }),
+    });
+    assert.equal(setupRes.status, 201);
 
+    const regRes = await app.request("http://localhost/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+      body: JSON.stringify({ name: "P1 User", email: "p1user@example.com", password: "UserPass#2026" }),
+    });
+    assert.equal(regRes.status, 201);
+    const { token: userToken } = await regRes.json();
+
+    // BUG-02: Virtual admin-key session is rejected with 403 on /api/users/*
+    const akLogin = await app.request("http://localhost/api/auth/admin/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "AxonDesk",
+        "X-Forwarded-For": "198.51.100.1",
+      },
+      body: JSON.stringify({ adminKey: "Phase01-BreakGlass-Key" }),
+    });
+    assert.equal(akLogin.status, 200);
+    const { token: adminKeyToken, user: adminKeyUser } = await akLogin.json();
+    assert.equal(adminKeyUser.id, "admin-key");
+
+    const akDeviceAttempt = await app.request("http://localhost/api/users/devices", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminKeyToken}`,
+        "X-Requested-With": "AxonDesk",
+      },
+      body: JSON.stringify({ id: "orphan-dev", nickname: "Orphan" }),
+    });
+    assert.equal(akDeviceAttempt.status, 403);
+    assert.equal(authDb.findDevice("orphan-dev"), null);
+
+    const akMcpHubAttempt = await app.request("http://localhost/api/users/mcp-hub", {
+      headers: { Authorization: `Bearer ${adminKeyToken}` },
+    });
+    assert.equal(akMcpHubAttempt.status, 403);
+
+    // BUG-06: Reverse proxy X-Forwarded-Proto & X-Forwarded-Host origin + Partitioned cookies
+    const proxyLogin = await app.request("http://localhost/api/auth/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "AxonDesk",
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "hub.prod.example",
+        "X-Forwarded-For": "198.51.100.2",
+      },
+      body: JSON.stringify({ email: "p1user@example.com", password: "UserPass#2026" }),
+    });
+    assert.equal(proxyLogin.status, 200);
+    const loginSetCookie = proxyLogin.headers.get("set-cookie") || "";
+    assert.ok(loginSetCookie.includes("SameSite=None"));
+    assert.ok(loginSetCookie.includes("Secure"));
+    assert.ok(loginSetCookie.includes("Partitioned"));
+
+    const wkAs = await app.request("http://127.0.0.1:8787/.well-known/oauth-authorization-server", {
+      headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "hub.prod.example" },
+    }).then((r) => r.json());
+    assert.equal(wkAs.issuer, "https://hub.prod.example");
+    assert.equal(wkAs.authorization_endpoint, "https://hub.prod.example/api/oauth/authorize");
+
+    const wkPr = await app.request("http://127.0.0.1:8787/.well-known/oauth-protected-resource", {
+      headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "hub.prod.example" },
+    }).then((r) => r.json());
+    assert.equal(wkPr.resource, "https://hub.prod.example/mcp/hub");
+
+    const unauthMcp = await app.request("http://127.0.0.1:8787/mcp/hub", {
+      method: "POST",
+      headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "hub.prod.example" },
+    });
+    assert.equal(unauthMcp.status, 401);
+    assert.equal(
+      unauthMcp.headers.get("www-authenticate"),
+      'Bearer resource_metadata="https://hub.prod.example/.well-known/oauth-protected-resource"'
+    );
+
+    const proxyHubRes = await app.request("http://127.0.0.1:8787/api/users/mcp-hub", {
+      headers: {
+        Authorization: `Bearer ${userToken}`,
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "hub.prod.example",
+      },
+    }).then((r) => r.json());
+    assert.ok(proxyHubRes.mcp_url.startsWith("https://hub.prod.example/mcp/hub?token="));
+
+    // Register confidential OAuth client via proxy
+    const redirectUri = "https://claude.ai/api/mcp/auth_callback";
+    const dcrRes = await app.request("http://localhost/api/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.3" },
+      body: JSON.stringify({ client_name: "P1 Confidential", redirect_uris: [redirectUri] }),
+    });
+    assert.equal(dcrRes.status, 201);
+    const dcr = await dcrRes.json();
+    assert.ok(dcr.client_secret);
+
+    // BUG-06: Unauthenticated /authorize redirect uses public proxy origin
+    const verifier = "phase01_pkce_verifier_secret_value_1234567890_abcdefghij";
+    const challenge = crypto.createHash("sha256").update(verifier).digest("base64url");
+    const unauthAuthz = await app.request(
+      `http://127.0.0.1:8787/api/oauth/authorize?response_type=code&client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256`,
+      { headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "hub.prod.example" } }
+    );
+    assert.equal(unauthAuthz.status, 302);
+    assert.ok((unauthAuthz.headers.get("location") || "").startsWith("https://hub.prod.example/users/login?next="));
+
+    // BUG-04: PKCE code_challenge required even for confidential OAuth clients
+    const missingPkceGet = await app.request(
+      `http://localhost/api/oauth/authorize?response_type=code&client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}`,
+      { headers: { Authorization: `Bearer ${userToken}` } }
+    );
+    assert.equal(missingPkceGet.status, 400);
+
+    // BUG-03 & BUG-06: Consent HTML POST without Origin/X-Requested-With succeeds & sets Partitioned CSRF cookie over proxy HTTPS
+    const authzGet = await app.request(
+      `http://127.0.0.1:8787/api/oauth/authorize?response_type=code&client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256`,
+      {
+        headers: {
+          Cookie: `axondesk_session=${encodeURIComponent(userToken)}`,
+          "X-Forwarded-Proto": "https",
+          "X-Forwarded-Host": "hub.prod.example",
+        },
+      }
+    );
+    assert.equal(authzGet.status, 200);
+    const csrfSetCookie = authzGet.headers.get("set-cookie") || "";
+    assert.ok(csrfSetCookie.includes("SameSite=None"));
+    assert.ok(csrfSetCookie.includes("Secure"));
+    assert.ok(csrfSetCookie.includes("Partitioned"));
+    const csrfCookiePair = csrfSetCookie.split(";")[0];
+    const consentHtml = await authzGet.text();
+    const csrfField = consentHtml.match(/name="csrf_token"\s+value="([^"]+)"/)?.[1] || "";
+
+    const consentPost = await app.request("http://127.0.0.1:8787/api/oauth/authorize", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Cookie: `axondesk_session=${encodeURIComponent(userToken)}; ${csrfCookiePair}`,
+      },
+      body: new URLSearchParams({
+        action: "approve",
+        csrf_token: csrfField,
+        client_id: dcr.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+      }).toString(),
+    });
+    assert.equal(consentPost.status, 302);
+    const authCode = new URL(consentPost.headers.get("location") || "").searchParams.get("code") || "";
+    assert.ok(authCode.startsWith("axcode_"));
+
+    // BUG-01: Confidential client with PKCE MUST still provide valid client_secret & matching client_id
+    const omitSecretRes = await app.request("http://localhost/api/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "198.51.100.10" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        redirect_uri: redirectUri,
+        client_id: dcr.client_id,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(omitSecretRes.status, 401);
+
+    // Mint a fresh code and confirm omitting client_id is rejected (400 invalid_grant)
+    const authzGet2 = await app.request(
+      `http://localhost/api/oauth/authorize?response_type=code&client_id=${encodeURIComponent(dcr.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256`,
+      { headers: { Authorization: `Bearer ${userToken}` } }
+    );
+    const csrfPair2 = (authzGet2.headers.get("set-cookie") || "").split(";")[0];
+    const csrfField2 = (await authzGet2.text()).match(/name="csrf_token"\s+value="([^"]+)"/)?.[1] || "";
+    const consentPost2 = await app.request("http://localhost/api/oauth/authorize", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Bearer ${userToken}`,
+        Cookie: csrfPair2,
+      },
+      body: new URLSearchParams({
+        action: "approve",
+        csrf_token: csrfField2,
+        client_id: dcr.client_id,
+        redirect_uri: redirectUri,
+        code_challenge: challenge,
+        code_challenge_method: "S256",
+      }).toString(),
+    });
+    const authCode2 = new URL(consentPost2.headers.get("location") || "").searchParams.get("code") || "";
+    const omitClientIdRes = await app.request("http://localhost/api/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "198.51.100.10" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode2,
+        redirect_uri: redirectUri,
+        client_secret: dcr.client_secret,
+        code_verifier: verifier,
+      }).toString(),
+    });
+    assert.equal(omitClientIdRes.status, 400);
+
+    // BUG-05: SQLite-backed rate limits across /login, /admin/login, /oauth/token, and restarted /oauth/register
+    for (let i = 0; i < 10; i++) {
+      const badLogin = await app.request("http://localhost/api/auth/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "AxonDesk",
+          "X-Forwarded-For": "198.51.100.20",
+        },
+        body: JSON.stringify({ email: "p1user@example.com", password: "WrongPassword!" }),
+      });
+      assert.equal(badLogin.status, 401);
+    }
+    const lockedLogin = await app.request("http://localhost/api/auth/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "AxonDesk",
+        "X-Forwarded-For": "198.51.100.20",
+      },
+      body: JSON.stringify({ email: "p1user@example.com", password: "UserPass#2026" }),
+    });
+    assert.equal(lockedLogin.status, 429);
+    assert.ok(Number(lockedLogin.headers.get("retry-after") || "0") >= 1);
+
+    for (let i = 0; i < 10; i++) {
+      const badAk = await app.request("http://localhost/api/auth/admin/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "AxonDesk",
+          "X-Forwarded-For": "198.51.100.21",
+        },
+        body: JSON.stringify({ adminKey: `wrong-key-${i}` }),
+      });
+      assert.equal(badAk.status, 401);
+    }
+    const lockedAk = await app.request("http://localhost/api/auth/admin/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "AxonDesk",
+        "X-Forwarded-For": "198.51.100.21",
+      },
+      body: JSON.stringify({ adminKey: "Phase01-BreakGlass-Key" }),
+    });
+    assert.equal(lockedAk.status, 429);
+    assert.ok(Number(lockedAk.headers.get("retry-after") || "0") >= 1);
+
+    // Token endpoint brute force (60 per 5 min)
+    for (let i = 0; i < 60; i++) {
+      const r = await app.request("http://localhost/api/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "198.51.100.30" },
+        body: new URLSearchParams({ grant_type: "authorization_code", code: "bogus" }).toString(),
+      });
+      assert.equal(r.status, 400);
+    }
+    const tokenRateLimited = await app.request("http://localhost/api/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "198.51.100.30" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code: "bogus" }).toString(),
+    });
+    assert.equal(tokenRateLimited.status, 429);
+    assert.ok(Number(tokenRateLimited.headers.get("retry-after") || "0") >= 1);
+
+    // DCR rate limit persists in SQLite even when createProductionApp is re-instantiated on same authDb
+    for (let i = 0; i < 20; i++) {
+      const r = await app.request("http://localhost/api/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.40" },
+        body: JSON.stringify({ client_name: `Persist ${i}`, redirect_uris: [redirectUri] }),
+      });
+      assert.equal(r.status, 201);
+    }
+    const appRestarted = createProductionApp({ authDb, broker });
+    const dcr21 = await appRestarted.request("http://localhost/api/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.40" },
+      body: JSON.stringify({ client_name: "Persist 21", redirect_uris: [redirectUri] }),
+    });
+    assert.equal(dcr21.status, 429);
+    assert.ok(Number(dcr21.headers.get("retry-after") || "0") >= 1);
+  } finally {
+    broker.shutdown();
+    authDb.close();
+  }
+});
+
+test("Phase 02 WS Reaper, Local Pause Enforcement, File Push/Pull SHA-256 & Static ETag (BUG-07, BUG-08, BUG-14, BUG-18)", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+
+  const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), "axondesk-dist-"));
+  fs.mkdirSync(path.join(tmpDist, "assets"), { recursive: true });
+  fs.writeFileSync(path.join(tmpDist, "index.html"), "<!doctype html><title>AxonDesk</title>");
+  fs.writeFileSync(path.join(tmpDist, "assets", "app.js"), "console.log('axondesk');");
+
+  const authDb = createAuthDb({ dbPath: ":memory:" });
+  const broker = createAgentBroker(authDb, {
+    authTimeoutMs: 250,
+    heartbeatStaleMs: 220,
+    pingIntervalMs: 50,
+  });
+  const app = createProductionApp({ authDb, broker, distDir: tmpDist });
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  broker.attachToServer(server);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  try {
+    // Setup & register user + device
+    await app.request("http://localhost/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+      body: JSON.stringify({ email: "p2admin@example.com", password: "AdminPass#2026" }),
+    });
+    const regRes = await app.request("http://localhost/api/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+      body: JSON.stringify({ name: "P2 User", email: "p2user@example.com", password: "UserPass#2026" }),
+    });
+    const { token: userToken } = await regRes.json();
+
+    const devRes = await app.request("http://localhost/api/users/devices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({ id: "p2-dev-01", nickname: "P2-Workstation" }),
+    });
+    const { device_token: deviceToken } = await devRes.json();
+
+    const ws = await openRawWs(
+      port,
+      `/ws/agent?device_id=${encodeURIComponent("p2-dev-01")}&token=${encodeURIComponent(deviceToken)}`
+    );
+    await ws.waitForMessage((m) => m.type === "auth_ok");
+
+    // 1. BUG-07: Local tray pause heartbeat immediately sets devices.paused = 1 and blocks tool execution with 423
+    ws.sendJson({ type: "heartbeat", paused: true, agent_state: "paused", cpu_percent: 12, ram_percent: 33 });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const devInfoPaused = await app
+      .request("http://localhost/api/users/devices/p2-dev-01", {
+        headers: { Authorization: `Bearer ${userToken}` },
+      })
+      .then((r) => r.json());
+    assert.equal(devInfoPaused.device.paused, true);
+    assert.equal(devInfoPaused.device.status, "paused");
+
+    const blockedCmd = await app.request("http://localhost/api/users/commands", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({ deviceId: "p2-dev-01", command: "whoami" }),
+    });
+    assert.equal(blockedCmd.status, 423);
+
+    // Local tray resume heartbeat immediately clears devices.paused = 0 and unblocks tool execution
+    ws.sendJson({ type: "heartbeat", paused: false, agent_state: "online", cpu_percent: 10, ram_percent: 30 });
+    await new Promise((r) => setTimeout(r, 40));
+    const devInfoResumed = await app
+      .request("http://localhost/api/users/devices/p2-dev-01", {
+        headers: { Authorization: `Bearer ${userToken}` },
+      })
+      .then((r) => r.json());
+    assert.equal(devInfoResumed.device.paused, false);
+    assert.equal(devInfoResumed.device.status, "online");
+
+    // 2. BUG-14: Push file attaches sha256 on final chunk; Pull file reassembles chunks and verifies sha256
+    const pushContent = Buffer.from("Hello AxonDesk Phase 02 SHA-256 verified file!", "utf8");
+    const pushSha256 = crypto.createHash("sha256").update(pushContent).digest("hex");
+    let receivedPushFrame = null;
+
+    const pushPromise = app.request("http://localhost/api/users/files", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({
+        deviceId: "p2-dev-01",
+        remotePath: "C:/Users/Public/verified.txt",
+        files: [{ name: "verified.txt", data: pushContent.toString("base64") }],
+      }),
+    });
+
+    receivedPushFrame = await ws.waitForMessage((m) => m.type === "file_chunk" && m.op === "push");
+    assert.equal(receivedPushFrame.sha256, pushSha256);
+    ws.sendJson({
+      type: "file_chunk_ack",
+      request_id: receivedPushFrame.request_id,
+      transfer_id: receivedPushFrame.transfer_id,
+      seq: 0,
+      ok: true,
+      message: "Uploaded verified.txt (46 bytes).",
+      result: { path: "C:/Users/Public/verified.txt", bytes_written: pushContent.length, sha256: pushSha256 },
+    });
+
+    const pushRes = await pushPromise;
+    assert.equal(pushRes.status, 200);
+    const pushJson = await pushRes.json();
+    assert.equal(pushJson.ok, true);
+    assert.equal(pushJson.results[0].sha256, pushSha256);
+
+    // Pull file (multi-chunk reassembly + valid SHA-256)
+    const pullContent = Buffer.from("Downloaded from desktop agent with end-to-end SHA-256!", "utf8");
+    const pullSha256 = crypto.createHash("sha256").update(pullContent).digest("hex");
+    const pullB64 = pullContent.toString("base64");
+    const mid = Math.floor(pullB64.length / 2);
+
+    const pullPromise = app.request("http://localhost/api/users/files/pull", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({
+        deviceId: "p2-dev-01",
+        remotePath: "C:/Users/Public/report.txt",
+      }),
+    });
+
+    const pullReq0 = await ws.waitForMessage((m) => m.type === "file_chunk" && m.op === "pull" && m.seq === 0);
+    ws.sendJson({
+      type: "file_chunk_ack",
+      request_id: pullReq0.request_id,
+      transfer_id: pullReq0.transfer_id,
+      seq: 0,
+      ok: true,
+      message: "Pulled report.txt.",
+      result: {
+        name: "report.txt",
+        path: "C:/Users/Public/report.txt",
+        size: pullContent.length,
+        sha256: pullSha256,
+        seq: 0,
+        total: 2,
+        data: pullB64.slice(0, mid),
+      },
+    });
+
+    const pullReq1 = await ws.waitForMessage((m) => m.type === "file_chunk" && m.op === "pull" && m.seq === 1);
+    ws.sendJson({
+      type: "file_chunk_ack",
+      request_id: pullReq1.request_id,
+      transfer_id: pullReq1.transfer_id,
+      seq: 1,
+      ok: true,
+      message: "Pulled report.txt.",
+      result: {
+        name: "report.txt",
+        path: "C:/Users/Public/report.txt",
+        size: pullContent.length,
+        sha256: pullSha256,
+        seq: 1,
+        total: 2,
+        data: pullB64.slice(mid),
+      },
+    });
+
+    const pullRes = await pullPromise;
+    assert.equal(pullRes.status, 200);
+    const pullJson = await pullRes.json();
+    assert.equal(pullJson.ok, true);
+    assert.equal(pullJson.name, "report.txt");
+    assert.equal(pullJson.sha256, pullSha256);
+    assert.equal(Buffer.from(pullJson.data, "base64").toString("utf8"), pullContent.toString("utf8"));
+
+    // Pull file with corrupted SHA-256 is rejected with 502 FileCorruptError
+    const badPullPromise = app.request("http://localhost/api/users/files/pull", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({
+        deviceId: "p2-dev-01",
+        remotePath: "C:/Users/Public/tampered.txt",
+      }),
+    });
+    const badPullReq = await ws.waitForMessage(
+      (m) => m.type === "file_chunk" && m.op === "pull" && m.remote_path === "C:/Users/Public/tampered.txt"
+    );
+    ws.sendJson({
+      type: "file_chunk_ack",
+      request_id: badPullReq.request_id,
+      transfer_id: badPullReq.transfer_id,
+      seq: 0,
+      ok: true,
+      message: "Pulled tampered.txt.",
+      result: {
+        name: "tampered.txt",
+        path: "C:/Users/Public/tampered.txt",
+        size: pullContent.length,
+        sha256: "f".repeat(64),
+        seq: 0,
+        total: 1,
+        data: pullB64,
+      },
+    });
+    const badPullRes = await badPullPromise;
+    assert.equal(badPullRes.status, 502);
+    const badPullJson = await badPullRes.json();
+    assert.ok(badPullJson.message.includes("FileCorruptError"));
+
+    // 3. BUG-18: Async static file serving returns ETag and 304 Not Modified on If-None-Match
+    const assetRes1 = await app.request("http://localhost/assets/app.js");
+    assert.equal(assetRes1.status, 200);
+    const assetEtag = assetRes1.headers.get("etag");
+    assert.ok(assetEtag && assetEtag.startsWith('W/"'));
+
+    const assetRes304 = await app.request("http://localhost/assets/app.js", {
+      headers: { "If-None-Match": assetEtag },
+    });
+    assert.equal(assetRes304.status, 304);
+
+    // 4. BUG-08: Stale WebSocket connection without activity for > heartbeatStaleMs (220ms) is reaped with 4008
+    assert.equal(broker.hasLiveSocket("p2-dev-01"), true);
+    const closeInfo = await ws.waitForClose(1500);
+    assert.equal(closeInfo?.code, 4008);
+    assert.equal(broker.hasLiveSocket("p2-dev-01"), false);
+    ws.socket.destroy();
+  } finally {
+    broker.shutdown();
+    await new Promise((resolve) => server.close(resolve));
+    authDb.close();
+    fs.rmSync(tmpDist, { recursive: true, force: true });
+  }
+});
+
+test("Phase 04 Parity: MCP SDK Streamable HTTP (202 notifications & Zod), /api/users/tools allowlist, Settings 0/1 Clamping, Telemetry & Dynamic Health (BUG-15, BUG-16, BUG-17)", async () => {
+  const authDb = createAuthDb({ dbPath: ":memory:", getAdminKey: () => "Phase04-Admin-Key" });
+  const broker = createAgentBroker(authDb);
+  const app = createProductionApp({
+    authDb,
+    broker,
+    getAdminKey: () => "Phase04-Admin-Key",
+  });
+
+  try {
+    const setupRes = await app.request("http://localhost/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+      body: JSON.stringify({ email: "p4admin@example.com", password: "AdminPass#2026" }),
+    });
+    assert.equal(setupRes.status, 201);
+
+    // 1. BUG-16: /api/auth/users accepts X-Admin-Key and coerces string max_devices ("12" -> 12)
+    const createUserViaKey = await app.request("http://localhost/api/auth/users", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Admin-Key": "Phase04-Admin-Key",
+      },
+      body: JSON.stringify({
+        name: "P4 Operator",
+        email: "p4user@example.com",
+        password: "UserPass#2026",
+        role: "user",
+        max_devices: "12",
+      }),
+    });
+    assert.equal(createUserViaKey.status, 201);
+    const createdUserJson = await createUserViaKey.json();
+    assert.equal(createdUserJson.user.max_devices, 12);
+
+    const loginRes = await app.request("http://localhost/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "AxonDesk" },
+      body: JSON.stringify({ email: "p4user@example.com", password: "UserPass#2026" }),
+    });
+    const { token: userToken } = await loginRes.json();
+
+    // 2. BUG-16: updateAdminSettings clamps 0 to [50, 50, 1] instead of falling back to defaults [85, 90, 15], and accepts timeout 1s
+    const zeroSettingsRes = await app.request("http://localhost/api/admin/settings", {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Admin-Key": "Phase04-Admin-Key",
+      },
+      body: JSON.stringify({
+        default_max_ram: 0,
+        default_max_cpu: 0,
+        default_timeout_sec: 0,
+      }),
+    });
+    assert.equal(zeroSettingsRes.status, 200);
+    const zeroSettingsJson = await zeroSettingsRes.json();
+    assert.equal(zeroSettingsJson.settings.default_max_ram, "50");
+    assert.equal(zeroSettingsJson.settings.default_max_cpu, "50");
+    assert.equal(zeroSettingsJson.settings.default_timeout_sec, "1");
+
+    // 3. BUG-15: POST /api/users/tools enforces allowlisted tools and per-tool Zod argument schemas
+    const devRes = await app.request("http://localhost/api/users/devices", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({ id: "p4-dev-01", nickname: "P4-Rig" }),
+    });
+    assert.equal(devRes.status, 201);
+    const { device_token: deviceToken } = await devRes.json();
+
+    const unknownToolRes = await app.request("http://localhost/api/users/tools", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({
+        deviceId: "p4-dev-01",
+        tool: "arbitrary_internal_tool",
+        args: {},
+      }),
+    });
+    assert.equal(unknownToolRes.status, 400);
+
+    const invalidArgsRes = await app.request("http://localhost/api/users/tools", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({
+        deviceId: "p4-dev-01",
+        tool: "read_file",
+        args: { path: "C:/test.txt", length: 9999 },
+      }),
+    });
+    assert.equal(invalidArgsRes.status, 400);
+
+    // 4. BUG-15: Official MCP SDK Streamable HTTP returns 202 empty on notifications/initialized
+    const notifRes = await app.request("http://localhost/mcp/p4-dev-01", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${deviceToken}`,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      }),
+    });
+    assert.equal(notifRes.status, 202);
+    assert.equal(await notifRes.text(), "");
+
+    // 5. BUG-17: Heartbeat persists hostname, cpu_count, disk_total_gb, disk_free_gb, uptime_sec & dynamic system_health
+    authDb.markDeviceAuthenticated("p4-dev-01", { osInfo: "Windows 11 Pro" });
+    authDb.recordDeviceHeartbeat("p4-dev-01", {
+      agent_state: "degraded",
+      paused: false,
+      hostname: "DESKTOP-P4RIG",
+      cpu_percent: 94.2,
+      cpu_count: 16,
+      ram_percent: 88.1,
+      ram_used_mb: 28192,
+      ram_total_mb: 32768,
+      disk_total_gb: 1000.5,
+      disk_free_gb: 412.25,
+      uptime_sec: 86400,
+    });
+
+    const origHasLive = broker.hasLiveSocket;
+    broker.hasLiveSocket = (id) => id === "p4-dev-01";
+
+    const listDevs = await app
+      .request("http://localhost/api/users/devices", {
+        headers: { Authorization: `Bearer ${userToken}` },
+      })
+      .then((r) => r.json());
+    const pubDev = listDevs.devices[0];
+    assert.equal(pubDev.hostname, "DESKTOP-P4RIG");
+    assert.equal(pubDev.cpu_count, 16);
+    assert.equal(pubDev.disk_total_gb, 1000.5);
+    assert.equal(pubDev.disk_free_gb, 412.25);
+    assert.equal(pubDev.uptime_sec, 86400);
+    assert.equal(pubDev.status, "degraded");
+
+    const degradedStats = await app
+      .request("http://localhost/api/admin/stats", {
+        headers: { "X-Admin-Key": "Phase04-Admin-Key" },
+      })
+      .then((r) => r.json());
+    assert.equal(degradedStats.stats.system_health, "degraded");
+
+    // Flip back to online -> system_health becomes healthy
+    authDb.recordDeviceHeartbeat("p4-dev-01", {
+      agent_state: "online",
+      paused: false,
+      cpu_percent: 12.0,
+      ram_percent: 40.0,
+    });
+    const healthyStats = await app
+      .request("http://localhost/api/admin/stats", {
+        headers: { "X-Admin-Key": "Phase04-Admin-Key" },
+      })
+      .then((r) => r.json());
+    assert.equal(healthyStats.stats.system_health, "healthy");
+
+    // 6. BUG-17: Offline get_system_info writes audit log with device_id/device_nickname and returns persisted telemetry
+    broker.hasLiveSocket = () => false;
+    const offlineInfoRes = await app.request("http://localhost/api/users/tools", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+      body: JSON.stringify({
+        deviceId: "p4-dev-01",
+        tool: "get_system_info",
+        args: {},
+      }),
+    });
+    assert.equal(offlineInfoRes.status, 200);
+    const offlineInfoJson = await offlineInfoRes.json();
+    assert.equal(offlineInfoJson.ok, true);
+    assert.equal(offlineInfoJson.device_id, "p4-dev-01");
+    assert.equal(offlineInfoJson.device_nickname, "P4-Rig");
+    assert.equal(offlineInfoJson.data.hostname, "DESKTOP-P4RIG");
+    assert.equal(offlineInfoJson.data.disk_total_gb, 1000.5);
+
+    // Log entry created and includes error_message field
+    authDb.writeLog(
+      createdUserJson.user.id,
+      "p4-dev-01",
+      "execute_command",
+      "badcmd",
+      "error",
+      12,
+      "CommandFailed: exit code 1",
+      "",
+      "P4-Rig"
+    );
+    const userLogsJson = await app
+      .request("http://localhost/api/users/logs", {
+        headers: { Authorization: `Bearer ${userToken}` },
+      })
+      .then((r) => r.json());
+    assert.ok(userLogsJson.logs.some((l) => l.tool_name === "get_system_info" && l.device_nickname === "P4-Rig"));
+    const errLog = userLogsJson.logs.find((l) => l.error_message === "CommandFailed: exit code 1");
+    assert.ok(errLog);
+
+    const adminLogsJson = await app
+      .request("http://localhost/api/admin/logs", {
+        headers: { "X-Admin-Key": "Phase04-Admin-Key" },
+      })
+      .then((r) => r.json());
+    assert.ok(adminLogsJson.logs.some((l) => l.error_message === "CommandFailed: exit code 1"));
+
+    // 7. BUG-17: MCP client secret prefixes match Cloudflare Worker (s_, axm_b_, axm_k_, axm_q_)
+    const cNoAuth = await app
+      .request("http://localhost/api/users/mcp-clients", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+        body: JSON.stringify({ name: "P4 NoAuth", auth_mode: "no_auth" }),
+      })
+      .then((r) => r.json());
+    assert.ok(cNoAuth.rawSecret.startsWith("s_"));
+
+    const cBearer = await app
+      .request("http://localhost/api/users/mcp-clients", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+        body: JSON.stringify({ name: "P4 Bearer", auth_mode: "auth", auth_type: "bearer" }),
+      })
+      .then((r) => r.json());
+    assert.ok(cBearer.rawSecret.startsWith("axm_b_"));
+
+    const cApiKey = await app
+      .request("http://localhost/api/users/mcp-clients", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+        body: JSON.stringify({ name: "P4 ApiKey", auth_mode: "auth", auth_type: "api_key" }),
+      })
+      .then((r) => r.json());
+    assert.ok(cApiKey.rawSecret.startsWith("axm_k_"));
+
+    const cQuery = await app
+      .request("http://localhost/api/users/mcp-clients", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${userToken}` },
+        body: JSON.stringify({ name: "P4 Query", auth_mode: "auth", auth_type: "query_token" }),
+      })
+      .then((r) => r.json());
+    assert.ok(cQuery.rawSecret.startsWith("axm_q_"));
+
+    broker.hasLiveSocket = origHasLive;
+  } finally {
+    broker.shutdown();
+    authDb.close();
+  }
+});

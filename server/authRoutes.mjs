@@ -37,9 +37,38 @@ export function extractToken(c) {
   return cookies[SESSION_COOKIE] || null;
 }
 
-function isHttpsRequest(c) {
-  const proto = (c.req.header("x-forwarded-proto") || "").toLowerCase();
-  return proto === "https" || c.req.url.startsWith("https://");
+export function isHttpsRequest(c) {
+  const proto = (c.req.header("x-forwarded-proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  if (proto === "https") return true;
+  if (proto === "http") return false;
+  return c.req.url.startsWith("https://");
+}
+
+export function resolvePublicOrigin(c) {
+  const url = new URL(c.req.url);
+  const rawProto = (c.req.header("x-forwarded-proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const proto = rawProto === "https" || rawProto === "http" ? rawProto : url.protocol.replace(":", "");
+  const rawHost = (c.req.header("x-forwarded-host") || c.req.header("host") || "")
+    .split(",")[0]
+    ?.trim();
+  if (rawHost && /^[a-zA-Z0-9._:-]+$/.test(rawHost)) {
+    return `${proto}://${rawHost}`;
+  }
+  return `${proto}://${url.host}`;
+}
+
+export function getClientIp(c) {
+  return (
+    (c.req.header("cf-connecting-ip") || "").trim() ||
+    (c.req.header("x-forwarded-for") || "").split(",")[0]?.trim() ||
+    "unknown"
+  );
 }
 
 function setSessionCookie(c, token) {
@@ -82,7 +111,9 @@ export function getAllowedOrigin(c, allowedOriginsRaw = process.env.ALLOWED_ORIG
   if (allowlist.length > 0) {
     return allowlist.includes(origin) ? origin : null;
   }
-  const host = c.req.header("x-forwarded-host") || c.req.header("host");
+  const host = (c.req.header("x-forwarded-host") || c.req.header("host") || "")
+    .split(",")[0]
+    ?.trim();
   if (!host) return null;
   try {
     return new URL(origin).host === host ? origin : null;
@@ -147,8 +178,10 @@ export function createAuthRoutes(
     const result = authDb.completeInitialSetup({
       email: body.email,
       password: body.password,
+      clientIp: getClientIp(c),
     });
     if (!result.ok) {
+      if (result.retryAfterSec) c.header("Retry-After", String(result.retryAfterSec));
       return c.json({ ok: false, message: result.message }, result.status);
     }
     setSessionCookie(c, result.token);
@@ -200,8 +233,13 @@ export function createAuthRoutes(
     if (!body || typeof body !== "object") {
       return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
     }
-    const result = authDb.login({ email: body.email, password: body.password });
+    const result = authDb.login({
+      email: body.email,
+      password: body.password,
+      clientIp: getClientIp(c),
+    });
     if (!result.ok) {
+      if (result.retryAfterSec) c.header("Retry-After", String(result.retryAfterSec));
       return c.json({ ok: false, message: result.message }, result.status);
     }
     setSessionCookie(c, result.token);
@@ -220,8 +258,10 @@ export function createAuthRoutes(
       adminKey: body.adminKey,
       email: body.email,
       password: body.password,
+      clientIp: getClientIp(c),
     });
     if (!result.ok) {
+      if (result.retryAfterSec) c.header("Retry-After", String(result.retryAfterSec));
       return c.json({ ok: false, message: result.message }, result.status);
     }
     setSessionCookie(c, result.token);
@@ -240,8 +280,10 @@ export function createAuthRoutes(
       name: body.name,
       email: body.email,
       password: body.password,
+      clientIp: getClientIp(c),
     });
     if (!result.ok) {
+      if (result.retryAfterSec) c.header("Retry-After", String(result.retryAfterSec));
       return c.json({ ok: false, message: result.message }, result.status);
     }
     setSessionCookie(c, result.token);
@@ -309,23 +351,35 @@ export function createAuthRoutes(
     );
   });
 
-  router.get("/users", (c) => {
+  const resolveAdminActor = (c) => {
     const token = extractToken(c);
-    const actor = authDb.verifySession(token);
-    if (!actor) return c.json({ ok: false, message: "Authentication required." }, 401);
-    if (actor.role !== "admin") {
-      return c.json({ ok: false, message: "Admin privileges required." }, 403);
+    const actor = token ? authDb.verifySession(token) : null;
+    if (actor) {
+      if (actor.role !== "admin") {
+        return { ok: false, status: 403, message: "Admin privileges required." };
+      }
+      return { ok: true, actor };
     }
-    return c.json({ ok: true, users: authDb.listUsers() });
+    const providedAdminKey = (c.req.header("x-admin-key") || extractBearer(c) || "").trim();
+    if (
+      c.get("adminKeyValid") === true ||
+      (providedAdminKey && typeof authDb.verifyAdminKey === "function" && authDb.verifyAdminKey(providedAdminKey))
+    ) {
+      return { ok: true, actor: { id: "admin-key", role: "admin" } };
+    }
+    return { ok: false, status: 401, message: "Authentication required." };
+  };
+
+  router.get("/users", (c) => {
+    const auth = resolveAdminActor(c);
+    if (!auth.ok) return c.json({ ok: false, message: auth.message }, auth.status);
+    const users = authDb.listUsers();
+    return c.json({ ok: true, message: `${users.length} user(s) loaded.`, users });
   });
 
   router.post("/users", async (c) => {
-    const token = extractToken(c);
-    const actor = authDb.verifySession(token);
-    if (!actor) return c.json({ ok: false, message: "Authentication required." }, 401);
-    if (actor.role !== "admin") {
-      return c.json({ ok: false, message: "Admin privileges required." }, 403);
-    }
+    const auth = resolveAdminActor(c);
+    if (!auth.ok) return c.json({ ok: false, message: auth.message }, auth.status);
     const body = await c.req.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
@@ -344,18 +398,14 @@ export function createAuthRoutes(
   });
 
   router.patch("/users/:id", async (c) => {
-    const token = extractToken(c);
-    const actor = authDb.verifySession(token);
-    if (!actor) return c.json({ ok: false, message: "Authentication required." }, 401);
-    if (actor.role !== "admin") {
-      return c.json({ ok: false, message: "Admin privileges required." }, 403);
-    }
+    const auth = resolveAdminActor(c);
+    if (!auth.ok) return c.json({ ok: false, message: auth.message }, auth.status);
     const body = await c.req.json().catch(() => null);
     if (!body || typeof body !== "object") {
       return c.json({ ok: false, message: "Invalid JSON request body." }, 400);
     }
     const targetId = decodeURIComponent(c.req.param("id"));
-    const result = authDb.adminUpdateUser(actor, targetId, body);
+    const result = authDb.adminUpdateUser(auth.actor, targetId, body);
     if (!result.ok) {
       return c.json({ ok: false, message: result.message }, result.status);
     }
@@ -369,16 +419,12 @@ export function createAuthRoutes(
   });
 
   router.delete("/users/:id", (c) => {
-    const token = extractToken(c);
-    const actor = authDb.verifySession(token);
-    if (!actor) return c.json({ ok: false, message: "Authentication required." }, 401);
-    if (actor.role !== "admin") {
-      return c.json({ ok: false, message: "Admin privileges required." }, 403);
-    }
+    const auth = resolveAdminActor(c);
+    if (!auth.ok) return c.json({ ok: false, message: auth.message }, auth.status);
     const targetId = decodeURIComponent(c.req.param("id"));
     const owned =
       typeof closeDeviceSockets === "function" ? authDb.listUserDevices(targetId, () => false) : [];
-    const result = authDb.adminDeleteUser(actor, targetId);
+    const result = authDb.adminDeleteUser(auth.actor, targetId);
     if (result.ok && typeof closeDeviceSockets === "function") {
       for (const d of owned) {
         closeDeviceSockets(d.id, 4003, "User deleted by administrator");

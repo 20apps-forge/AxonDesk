@@ -18,6 +18,22 @@ function getUserId(env: UserBindings): string {
   return user.id;
 }
 
+function resolvePublicOrigin(request: Request): string {
+  const url = new URL(request.url);
+  const rawProto = (request.headers.get("X-Forwarded-Proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const proto = rawProto === "https" || rawProto === "http" ? rawProto : url.protocol.replace(":", "");
+  const rawHost = (request.headers.get("X-Forwarded-Host") || request.headers.get("Host") || "")
+    .split(",")[0]
+    ?.trim();
+  if (rawHost && /^[a-zA-Z0-9._:-]+$/.test(rawHost)) {
+    return `${proto}://${rawHost}`;
+  }
+  return `${proto}://${url.host}`;
+}
+
 async function forwardJson(res: Response): Promise<Response> {
   return new Response(await res.text(), {
     status: res.status,
@@ -142,7 +158,7 @@ app.get("/mcp-hub", async (c) => {
   if (!res.ok || !body.ok || !body.token) {
     return c.json(body, res.status as 200);
   }
-  const origin = new URL(c.req.url).origin;
+  const origin = resolvePublicOrigin(c.req.raw);
   const mcpUrl = `${origin}/mcp/hub?token=${encodeURIComponent(body.token)}`;
   return c.json({
     ok: true,
@@ -167,7 +183,7 @@ app.post("/mcp-hub/rotate", async (c) => {
   if (!res.ok || !body.ok || !body.token) {
     return c.json(body, res.status as 200);
   }
-  const origin = new URL(c.req.url).origin;
+  const origin = resolvePublicOrigin(c.req.raw);
   const mcpUrl = `${origin}/mcp/hub?token=${encodeURIComponent(body.token)}`;
   return c.json({
     ok: true,
@@ -204,7 +220,7 @@ app.post("/mcp-clients", async (c) => {
       400
     );
   }
-  const origin = new URL(c.req.url).origin;
+  const origin = resolvePublicOrigin(c.req.raw);
   return forwardJson(
     await getStub(c.env).fetch("https://do/internal/users/mcp-clients", {
       method: "POST",
@@ -242,7 +258,7 @@ app.patch("/mcp-clients/:id", async (c) => {
 app.post("/mcp-clients/:id/rotate", async (c) => {
   const userId = getUserId(c.env);
   const id = encodeURIComponent(c.req.param("id"));
-  const origin = new URL(c.req.url).origin;
+  const origin = resolvePublicOrigin(c.req.raw);
   return forwardJson(
     await getStub(c.env).fetch(`https://do/internal/users/mcp-clients/${id}/rotate`, {
       method: "POST",
@@ -310,19 +326,70 @@ app.post("/commands", async (c) => {
   );
 });
 
-const toolSchema = z.object({
-  deviceId: z.string().trim().min(1),
-  tool: z.string().trim().min(1),
+const ALLOWED_USER_TOOLS = [
+  "get_system_info",
+  "execute_command",
+  "read_file",
+  "write_file",
+  "list_directory",
+  "delete_path",
+] as const;
+
+const toolArgsSchemas: Record<(typeof ALLOWED_USER_TOOLS)[number], z.ZodTypeAny> = {
+  get_system_info: z.record(z.unknown()).optional().default({}),
+  execute_command: z.object({
+    command: z.string().trim().min(1, "command is required."),
+    timeout_sec: z.number().min(1).max(30).optional(),
+    shell: z.enum(["auto", "powershell"]).optional(),
+  }),
+  read_file: z.object({
+    path: z.string().trim().min(1, "path is required."),
+    offset: z.number().int().min(0).optional(),
+    length: z.number().int().min(1).max(500).optional(),
+  }),
+  write_file: z
+    .object({
+      path: z.string().trim().min(1, "path is required."),
+      content: z.string().optional(),
+      content_base64: z.string().optional(),
+      mode: z.enum(["rewrite", "append"]).optional(),
+    })
+    .refine((a) => a.content !== undefined || a.content_base64 !== undefined, {
+      message: "Either 'content' or 'content_base64' is required.",
+    }),
+  list_directory: z.object({
+    path: z.string().trim().min(1, "path is required."),
+    depth: z.number().int().min(1).max(5).optional(),
+  }),
+  delete_path: z.object({
+    path: z.string().trim().min(1, "path is required."),
+  }),
+};
+
+const toolEnvelopeSchema = z.object({
+  deviceId: z.string().trim().min(1, "deviceId and tool are required."),
+  tool: z.enum(ALLOWED_USER_TOOLS, {
+    errorMap: () => ({
+      message: `Unsupported tool. Allowed tools: ${ALLOWED_USER_TOOLS.join(", ")}.`,
+    }),
+  }),
   args: z.record(z.unknown()).optional(),
 });
 
 app.post("/tools", async (c) => {
   const userId = getUserId(c.env);
   const raw = await c.req.json().catch(() => null);
-  const parsed = toolSchema.safeParse(raw);
+  const parsed = toolEnvelopeSchema.safeParse(raw);
   if (!parsed.success) {
     return c.json(
       { ok: false, message: parsed.error.issues[0]?.message || "deviceId and tool are required." },
+      400
+    );
+  }
+  const argsParsed = toolArgsSchemas[parsed.data.tool].safeParse(parsed.data.args ?? {});
+  if (!argsParsed.success) {
+    return c.json(
+      { ok: false, message: argsParsed.error.issues[0]?.message || `Invalid arguments for ${parsed.data.tool}.` },
       400
     );
   }
@@ -334,15 +401,17 @@ app.post("/tools", async (c) => {
         userId,
         deviceId: parsed.data.deviceId,
         tool: parsed.data.tool,
-        args: parsed.data.args || {},
+        args: argsParsed.data || {},
       }),
     })
   );
 });
 
 const MAX_FILES_PER_BATCH = 20;
-const MAX_FILE_B64_CHARS = 7_000_000;
-const MAX_BATCH_B64_CHARS = 14_000_000;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_BATCH_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_B64_CHARS = Math.ceil(MAX_FILE_BYTES / 3) * 4;
+const MAX_BATCH_B64_CHARS = Math.ceil(MAX_BATCH_BYTES / 3) * 4;
 
 const filesSchema = z.object({
   deviceId: z.string().trim().min(1),
@@ -376,6 +445,30 @@ app.post("/files", async (c) => {
   }
   return forwardJson(
     await getStub(c.env).fetch("https://do/internal/users/files", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId, ...parsed.data }),
+    })
+  );
+});
+
+const pullFileSchema = z.object({
+  deviceId: z.string().trim().min(1, "deviceId is required."),
+  remotePath: z.string().trim().min(1, "remotePath is required."),
+});
+
+app.post("/files/pull", async (c) => {
+  const userId = getUserId(c.env);
+  const raw = await c.req.json().catch(() => null);
+  const parsed = pullFileSchema.safeParse(raw);
+  if (!parsed.success) {
+    return c.json(
+      { ok: false, message: parsed.error.issues[0]?.message || "deviceId and remotePath are required." },
+      400
+    );
+  }
+  return forwardJson(
+    await getStub(c.env).fetch("https://do/internal/users/files/pull", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ userId, ...parsed.data }),

@@ -76,7 +76,8 @@ function UserWorkspace() {
         setDevices(res.devices);
         setHubOnline(true);
       } else {
-        setHubOnline(res.status > 0 && res.status < 500);
+        const statusRes = await api.getPublicStatus().catch(() => null);
+        setHubOnline(Boolean(statusRes?.ok && statusRes?.service === "online"));
       }
       return res;
     } finally {
@@ -386,10 +387,13 @@ function AdminPanel() {
         api.getAdminSettings(),
       ]);
       const [sRes, uRes, dRes, lRes, cfgRes] = responses;
-      const anyReachable = responses.some(
-        (r) => r?.ok || (typeof r?.status === "number" && r.status > 0 && r.status < 500)
-      );
-      setAdminHubOnline(anyReachable);
+      const anyOk = responses.some((r) => r?.ok === true || r?.status === 200);
+      if (anyOk) {
+        setAdminHubOnline(true);
+      } else {
+        const statusRes = await api.getPublicStatus().catch(() => null);
+        setAdminHubOnline(Boolean(statusRes?.ok && statusRes?.service === "online"));
+      }
       if (sRes?.ok && sRes.stats) setStats(sRes.stats);
       if (uRes?.ok && Array.isArray(uRes.users)) setUsers(uRes.users);
       if (dRes?.ok && Array.isArray(dRes.devices)) setDevices(dRes.devices);

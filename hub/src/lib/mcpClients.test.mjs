@@ -64,6 +64,24 @@ test("formatAuthModeLabel, buildClientEndpointUrl, and config snippets produce e
   });
   assert.equal(noAuthUrl, "https://hub.example.com/mcp/c/cli_1234/sec_abcd");
 
+  const maskedNoAuthUrl = buildClientEndpointUrl({
+    origin: "https://hub.example.com/",
+    clientId: "cli_1234",
+    authMode: "no_auth",
+    authType: "none",
+    secretPrefix: "s_123456",
+  });
+  assert.equal(maskedNoAuthUrl, "https://hub.example.com/mcp/c/cli_1234/s_123456...");
+
+  const queryTokenUrl = buildClientEndpointUrl({
+    origin: "https://hub.example.com/",
+    clientId: "cli_5678",
+    authMode: "auth",
+    authType: "query_token",
+    rawSecret: "axm_q_999",
+  });
+  assert.equal(queryTokenUrl, "https://hub.example.com/mcp/hub?token=axm_q_999");
+
   const bearerSnippets = buildClientConfigSnippets({
     origin: "https://hub.example.com",
     client: { id: "cli_2", name: "Cursor", auth_mode: "auth", auth_type: "bearer" },

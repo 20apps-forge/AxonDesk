@@ -123,13 +123,41 @@ class AxonAgent:
             on_quit=self.request_stop,
         )
 
-    def set_paused(self, paused: bool) -> None:
+    async def send_heartbeat_now(self) -> bool:
+        ws = self._ws
+        if ws is None:
+            return False
+        try:
+            await ws.send(json.dumps(self.build_heartbeat_payload()))
+            return True
+        except Exception:
+            return False
+
+    def _schedule_heartbeat(self) -> None:
+        if self._ws is None:
+            return
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(lambda: loop.create_task(self.send_heartbeat_now()))
+                return
+            except RuntimeError:
+                pass
+        try:
+            running = asyncio.get_running_loop()
+            running.create_task(self.send_heartbeat_now())
+        except RuntimeError:
+            pass
+
+    def set_paused(self, paused: bool, notify_hub: bool = True) -> None:
         self.paused = bool(paused)
         self.tray.set_status("paused" if self.paused else "connected")
         log.info("Agent state changed: %s", "paused" if self.paused else "online")
+        if notify_hub:
+            self._schedule_heartbeat()
 
     def toggle_pause(self) -> bool:
-        self.set_paused(not self.paused)
+        self.set_paused(not self.paused, notify_hub=True)
         return self.paused
 
     def request_stop(self) -> None:
@@ -216,7 +244,7 @@ class AxonAgent:
         if mtype == "auth_ok":
             self._backoff = BACKOFF_INITIAL_SEC
             if "paused" in msg:
-                self.set_paused(bool(msg["paused"]))
+                self.set_paused(bool(msg["paused"]), notify_hub=False)
             else:
                 self.tray.set_status("paused" if self.paused else "connected")
             if isinstance(msg.get("guardrails"), dict):
@@ -238,12 +266,12 @@ class AxonAgent:
         if mtype == "control":
             action = str(msg.get("action") or "").lower()
             if action == "pause":
-                self.set_paused(True)
+                self.set_paused(True, notify_hub=False)
             elif action == "resume":
-                self.set_paused(False)
+                self.set_paused(False, notify_hub=False)
             elif action in ("disconnect", "kill"):
                 log.warning("Received '%s' control command from Hub; pausing and reconnecting.", action)
-                self.set_paused(True)
+                self.set_paused(True, notify_hub=False)
                 if self._ws is not None:
                     await self._ws.close()
             elif action in ("shutdown", "terminate"):
@@ -284,7 +312,10 @@ class AxonAgent:
 
         if mtype == "file_chunk":
             transfer_id = str(msg.get("transfer_id") or "")
-            seq = int(msg.get("seq") or 0)
+            try:
+                seq = int(msg.get("seq") or 0)
+            except (TypeError, ValueError):
+                seq = 0
             request_id = str(msg.get("request_id") or f"{transfer_id}:{seq}")
             if self.paused:
                 await send_fn(
@@ -301,7 +332,7 @@ class AxonAgent:
                 )
                 return
 
-            ack = self.tools.handle_file_chunk(msg)
+            ack = await self.tools.handle_file_chunk_async(msg)
             await send_fn(ack)
 
     async def _send_json(self, ws, payload: dict) -> None:
@@ -350,7 +381,7 @@ class AxonAgent:
                             self._ws = None
                             break
                         await self._send_json(ws, self.build_auth_payload())
-                        self.tray.set_status("paused" if self.paused else "connected")
+
 
                         async def heartbeat_loop() -> None:
                             try:

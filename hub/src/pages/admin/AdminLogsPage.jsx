@@ -73,7 +73,7 @@ export function AdminLogsPage({ logs = [], loading = false, onRefresh }) {
       >
         {detail && (
           <pre className="mono-pre">
-            {detail.output || detail.message || "—"}
+            {detail.output || detail.error_message || detail.message || "—"}
           </pre>
         )}
       </Modal>

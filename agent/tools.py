@@ -13,7 +13,11 @@ Implements:
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import binascii
+import hashlib
+import math
 import os
 import platform
 import shutil
@@ -39,10 +43,36 @@ MAX_DIR_ENTRIES = 100
 MAX_TOTAL_DIR_ENTRIES = 500
 DEFAULT_LIST_DEPTH = 2
 MAX_LIST_DEPTH = 5
-MAX_WRITE_BYTES = 5 * 1024 * 1024
+MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_BATCH_BYTES = 10 * 1024 * 1024
+MAX_WRITE_BYTES = MAX_FILE_BYTES
 MAX_WRITE_B64_CHARS = ((MAX_WRITE_BYTES + 2) // 3) * 4 + 1024
-MAX_TRANSFER_BYTES = 10 * 1024 * 1024
+MAX_TRANSFER_BYTES = MAX_FILE_BYTES
 MAX_TRANSFER_B64_CHARS = ((MAX_TRANSFER_BYTES + 2) // 3) * 4 + 1024
+PULL_CHUNK_B64_CHARS = 65_536
+READ_PROBE_BYTES = 65_536
+AGENT_BUSY_ERROR = "Agent busy: task in progress"
+
+
+def _parse_int(raw: Any, name: str, default: int | None = None) -> int:
+    if raw is None or raw == "":
+        if default is not None:
+            return default
+        raise ValueError(f"InvalidParameter: '{name}' is required and must be an integer.")
+    if isinstance(raw, bool):
+        raise ValueError(f"InvalidParameter: '{name}' must be an integer.")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"InvalidParameter: '{name}' must be an integer (got {raw!r}).") from exc
+
+
+def _decode_base64_strict(raw_b64: str, field_name: str = "data") -> bytes:
+    cleaned = "".join(str(raw_b64 or "").split())
+    try:
+        return base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"InvalidBase64: '{field_name}' is not valid base64 encoding.") from exc
 
 
 def _default_upload_dir() -> Path:
@@ -125,6 +155,7 @@ class ToolExecutor:
         self.started_at = time.time()
         self.allowed_directories: list[str] = list(cfg.get("allowed_directories") or [])
         self._transfers: dict[str, dict[str, Any]] = {}
+        self._task_lock = asyncio.Lock()
 
     def _evict_stale_transfers(
         self,
@@ -151,7 +182,7 @@ class ToolExecutor:
                 self._transfers.pop(tid, None)
 
     def get_system_info(self, agent_state: str = "online", paused: bool = False) -> dict:
-        sample = sample_system_resources()
+        _, _, sample = self.guardrails.breaker.check()
         disk_root = Path(os.environ.get("SystemDrive", "C:\\")) if os.name == "nt" else Path("/")
         try:
             usage = shutil.disk_usage(disk_root)
@@ -168,6 +199,7 @@ class ToolExecutor:
             except Exception:
                 pass
 
+        effective_state = "paused" if paused else ("degraded" if self.guardrails.breaker.tripped else agent_state)
         return {
             "os_info": f"{platform.system()} {platform.release()} ({platform.version()})",
             "hostname": socket.gethostname(),
@@ -179,7 +211,7 @@ class ToolExecutor:
             "disk_total_gb": disk_total_gb,
             "disk_free_gb": disk_free_gb,
             "uptime_sec": uptime_sec,
-            "agent_state": agent_state,
+            "agent_state": effective_state,
             "paused": paused,
         }
 
@@ -194,26 +226,35 @@ class ToolExecutor:
         if not target.is_file():
             raise IsADirectoryError(f"NotAFile: '{target}' is a directory.")
 
-        offset = max(0, int(args.get("offset") or 0))
+        offset = max(0, _parse_int(args.get("offset"), "offset", default=0))
         req_length = args.get("length")
         max_lines = (
-            max(1, min(int(req_length), MAX_READ_LINES))
+            max(1, min(_parse_int(req_length, "length"), MAX_READ_LINES))
             if req_length is not None
             else MAX_READ_LINES
         )
 
+        file_size = target.stat().st_size
+        if file_size > MAX_FILE_BYTES:
+            return {
+                "ok": False,
+                "error": (
+                    f"FileTooLargeError: File '{target}' ({file_size} bytes) exceeds "
+                    f"maximum allowed read_file size of {MAX_FILE_BYTES} bytes; use file_transfer."
+                ),
+            }
+
         with target.open("rb") as probe_fh:
-            probe = probe_fh.read(8192)
+            probe = probe_fh.read(READ_PROBE_BYTES)
         if _is_binary_bytes(probe):
             return {
                 "ok": False,
-                "error": f"BinaryFileError: File '{target}' appears to be binary and cannot be read as text.",
+                "error": f"BinaryFileError: Binary file not supported by read_file; use file_transfer ('{target}').",
             }
 
         collected: list[str] = []
         bytes_read = 0
         truncated = False
-        file_size = target.stat().st_size
 
         with target.open("r", encoding="utf-8", errors="replace") as fh:
             for idx, line in enumerate(fh):
@@ -267,7 +308,7 @@ class ToolExecutor:
                 raise ValueError(
                     f"WritePayloadTooLarge: Payload exceeds maximum allowed size of {MAX_WRITE_BYTES} bytes."
                 )
-            raw_bytes = base64.b64decode(raw_b64)
+            raw_bytes = _decode_base64_strict(raw_b64, "content_base64")
             if len(raw_bytes) > MAX_WRITE_BYTES:
                 raise ValueError(
                     f"WritePayloadTooLarge: Payload ({len(raw_bytes)} bytes) exceeds maximum allowed size of {MAX_WRITE_BYTES} bytes."
@@ -301,6 +342,10 @@ class ToolExecutor:
         }
 
     def list_directory(self, args: dict) -> dict:
+        allowed, reason, _ = self.guardrails.breaker.check()
+        if not allowed:
+            return {"ok": False, "error": reason}
+
         target = resolve_safe_path(args.get("path", "."), self.allowed_directories)
         if not target.exists():
             raise FileNotFoundError(f"PathNotFound: '{target}' does not exist.")
@@ -308,7 +353,11 @@ class ToolExecutor:
             raise NotADirectoryError(f"NotADirectory: '{target}' is not a directory.")
 
         raw_depth = args.get("depth")
-        depth = DEFAULT_LIST_DEPTH if raw_depth is None else max(1, min(int(raw_depth), MAX_LIST_DEPTH))
+        depth = (
+            DEFAULT_LIST_DEPTH
+            if raw_depth is None
+            else max(1, min(_parse_int(raw_depth, "depth"), MAX_LIST_DEPTH))
+        )
 
         entries: list[dict[str, Any]] = []
         truncated = False
@@ -322,7 +371,7 @@ class ToolExecutor:
                     current.iterdir(),
                     key=lambda p: (not p.is_dir(), p.name.lower()),
                 )
-            except PermissionError:
+            except OSError:
                 return
 
             if not children:
@@ -339,7 +388,10 @@ class ToolExecutor:
                 if len(entries) >= MAX_TOTAL_DIR_ENTRIES:
                     truncated = True
                     return
-                is_dir = child.is_dir()
+                try:
+                    is_dir = child.is_dir()
+                except OSError:
+                    is_dir = False
                 try:
                     size = 0 if is_dir else child.stat().st_size
                 except OSError:
@@ -372,6 +424,10 @@ class ToolExecutor:
         }
 
     def delete_path(self, args: dict) -> dict:
+        allowed, reason, _ = self.guardrails.breaker.check()
+        if not allowed:
+            return {"ok": False, "error": reason}
+
         raw = str(args.get("path") or "")
         target = resolve_safe_path(raw, self.allowed_directories)
         if is_dangerous_root(target, raw):
@@ -402,82 +458,116 @@ class ToolExecutor:
         tool = str(msg.get("tool") or "")
         args = msg.get("args") if isinstance(msg.get("args"), dict) else {}
 
-        try:
-            if tool == "get_system_info":
-                info = self.get_system_info(agent_state=agent_state, paused=paused)
-                return {
-                    "type": "tool_response",
-                    "request_id": request_id,
-                    "ok": True,
-                    "message": "System telemetry collected.",
-                    "result": info,
-                    "error": None,
-                }
-
-            if tool == "execute_command":
-                res = await self.guardrails.execute_command(
-                    command=str(args.get("command") or ""),
-                    timeout_sec=args.get("timeout_sec"),
-                    shell=str(args.get("shell") or "auto"),
-                )
-                return {
-                    "type": "tool_response",
-                    "request_id": request_id,
-                    "ok": res["ok"],
-                    "message": (
-                        f"exit code {res['exit_code']} ({res['duration_ms']}ms)"
-                        if res["ok"]
-                        else str(res["error"] or "Command execution failed.")
-                    ),
-                    "result": {
-                        "stdout": res["stdout"],
-                        "stderr": res["stderr"],
-                        "exit_code": res["exit_code"],
-                        "duration_ms": res["duration_ms"],
-                        "truncated": res["truncated"],
-                        "status": res["status"],
-                    },
-                    "error": res["error"],
-                }
-
-            if tool == "read_file":
-                out = self.read_file(args)
-            elif tool == "write_file":
-                out = self.write_file(args)
-            elif tool == "list_directory":
-                out = self.list_directory(args)
-            elif tool == "delete_path":
-                out = self.delete_path(args)
-            else:
-                return {
-                    "type": "tool_response",
-                    "request_id": request_id,
-                    "ok": False,
-                    "message": f"UnknownTool: '{tool}' is not supported.",
-                    "result": None,
-                    "error": f"UnknownTool: '{tool}' is not supported.",
-                }
-
-            ok = bool(out.get("ok"))
-            err = out.get("error")
-            return {
-                "type": "tool_response",
-                "request_id": request_id,
-                "ok": ok,
-                "message": out.get("message") or err or ("Completed." if ok else "Failed."),
-                "result": out.get("result"),
-                "error": None if ok else str(err or out.get("message") or "Tool failed."),
-            }
-        except Exception as exc:  # noqa: BLE001 — preserve exact error
-            err_msg = str(exc)
+        if self._task_lock.locked():
             return {
                 "type": "tool_response",
                 "request_id": request_id,
                 "ok": False,
-                "message": err_msg,
+                "message": AGENT_BUSY_ERROR,
                 "result": None,
-                "error": err_msg,
+                "error": AGENT_BUSY_ERROR,
             }
+
+        async with self._task_lock:
+            try:
+                if tool == "get_system_info":
+                    info = await asyncio.to_thread(self.get_system_info, agent_state, paused)
+                    return {
+                        "type": "tool_response",
+                        "request_id": request_id,
+                        "ok": True,
+                        "message": "System telemetry collected.",
+                        "result": info,
+                        "error": None,
+                    }
+
+                if tool == "execute_command":
+                    res = await self.guardrails.execute_command(
+                        command=str(args.get("command") or ""),
+                        timeout_sec=args.get("timeout_sec"),
+                        shell=str(args.get("shell") or "auto"),
+                    )
+                    return {
+                        "type": "tool_response",
+                        "request_id": request_id,
+                        "ok": res["ok"],
+                        "message": (
+                            f"exit code {res['exit_code']} ({res['duration_ms']}ms)"
+                            if res["ok"]
+                            else str(res["error"] or "Command execution failed.")
+                        ),
+                        "result": {
+                            "stdout": res["stdout"],
+                            "stderr": res["stderr"],
+                            "exit_code": res["exit_code"],
+                            "duration_ms": res["duration_ms"],
+                            "truncated": res["truncated"],
+                            "status": res["status"],
+                        },
+                        "error": res["error"],
+                    }
+
+                if tool == "read_file":
+                    out = await asyncio.to_thread(self.read_file, args)
+                elif tool == "write_file":
+                    out = await asyncio.to_thread(self.write_file, args)
+                elif tool == "list_directory":
+                    out = await asyncio.to_thread(self.list_directory, args)
+                elif tool == "delete_path":
+                    out = await asyncio.to_thread(self.delete_path, args)
+                else:
+                    return {
+                        "type": "tool_response",
+                        "request_id": request_id,
+                        "ok": False,
+                        "message": f"UnknownTool: '{tool}' is not supported.",
+                        "result": None,
+                        "error": f"UnknownTool: '{tool}' is not supported.",
+                    }
+
+                ok = bool(out.get("ok"))
+                err = out.get("error")
+                return {
+                    "type": "tool_response",
+                    "request_id": request_id,
+                    "ok": ok,
+                    "message": out.get("message") or err or ("Completed." if ok else "Failed."),
+                    "result": out.get("result"),
+                    "error": None if ok else str(err or out.get("message") or "Tool failed."),
+                }
+            except Exception as exc:  # noqa: BLE001 — preserve exact error
+                err_msg = str(exc)
+                return {
+                    "type": "tool_response",
+                    "request_id": request_id,
+                    "ok": False,
+                    "message": err_msg,
+                    "result": None,
+                    "error": err_msg,
+                }
+
+    async def handle_file_chunk_async(self, msg: dict) -> dict:
+        transfer_id = str(msg.get("transfer_id") or "").strip()
+        try:
+            seq = _parse_int(msg.get("seq"), "seq", default=0)
+        except ValueError:
+            seq = 0
+        request_id = str(msg.get("request_id") or f"{transfer_id}:{seq}")
+
+        if self._task_lock.locked():
+            return {
+                "type": "file_chunk_ack",
+                "request_id": request_id,
+                "transfer_id": transfer_id,
+                "seq": seq,
+                "ok": False,
+                "message": AGENT_BUSY_ERROR,
+                "result": None,
+                "error": AGENT_BUSY_ERROR,
+            }
+
+        async with self._task_lock:
+            return await asyncio.to_thread(self.handle_file_chunk, msg)
 
     def handle_file_chunk(self, msg: dict) -> dict:
         self._evict_stale_transfers()
@@ -486,13 +576,64 @@ class ToolExecutor:
         name = Path(str(msg.get("name") or "upload.bin")).name
         request_id = str(msg.get("request_id") or f"{transfer_id}:0")
         multi_file = bool(msg.get("multi_file"))
+        op = str(msg.get("op") or "push").strip().lower()
 
         try:
-            seq = int(msg.get("seq") if msg.get("seq") is not None else 0)
+            seq = _parse_int(msg.get("seq"), "seq", default=0)
             request_id = str(msg.get("request_id") or f"{transfer_id}:{seq}")
-            raw_total = int(msg.get("total") if msg.get("total") is not None else 1)
             if not transfer_id:
                 raise ValueError("Missing transfer_id.")
+
+            allowed, reason, _ = self.guardrails.breaker.check()
+            if not allowed:
+                raise RuntimeError(reason)
+
+            if op == "pull":
+                raw_source = str(msg.get("remote_path") or msg.get("remotePath") or msg.get("path") or "").strip()
+                if not raw_source:
+                    raise ValueError("Missing remote_path for file pull.")
+                source = resolve_safe_path(
+                    raw_source,
+                    self.allowed_directories,
+                    default_base=_default_upload_dir(),
+                )
+                if not source.exists():
+                    raise FileNotFoundError(f"FileNotFound: '{source}' does not exist.")
+                if source.is_dir() or not source.is_file():
+                    raise IsADirectoryError(f"NotAFile: '{source}' is not a regular file.")
+                file_size = source.stat().st_size
+                if file_size > MAX_FILE_BYTES:
+                    raise ValueError(
+                        f"FileTooLarge: '{source.name}' ({file_size} bytes) exceeds maximum allowed pull size of {MAX_FILE_BYTES} bytes."
+                    )
+                raw_bytes = source.read_bytes()
+                sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+                full_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                chunk_chars = max(1024, _parse_int(msg.get("chunk_size"), "chunk_size", default=PULL_CHUNK_B64_CHARS))
+                total_chunks = max(1, math.ceil(len(full_b64) / chunk_chars))
+                if seq < 0 or seq >= total_chunks:
+                    raise ValueError(f"Invalid pull chunk sequence {seq} for total {total_chunks}.")
+                chunk_data = full_b64[seq * chunk_chars : (seq + 1) * chunk_chars]
+                return {
+                    "type": "file_chunk_ack",
+                    "request_id": request_id,
+                    "transfer_id": transfer_id,
+                    "seq": seq,
+                    "ok": True,
+                    "message": f"Pulled {source.name} ({len(raw_bytes)} bytes).",
+                    "result": {
+                        "name": source.name,
+                        "path": str(source),
+                        "size": len(raw_bytes),
+                        "sha256": sha256_hex,
+                        "seq": seq,
+                        "total": total_chunks,
+                        "data": chunk_data,
+                    },
+                    "error": None,
+                }
+
+            raw_total = _parse_int(msg.get("total"), "total", default=1)
             if raw_total < 1:
                 raise ValueError(f"Invalid total chunk count: {raw_total}.")
             total = raw_total
@@ -505,7 +646,7 @@ class ToolExecutor:
             if multi_file:
                 if raw_dest and raw_dest != name:
                     if dest.exists() and not dest.is_dir():
-                        raise IsADirectoryError(
+                        raise FileExistsError(
                             "Target path is an existing file; specify a directory for multi-file upload."
                         )
                     dest = resolve_safe_path(str(dest / name), self.allowed_directories)
@@ -516,14 +657,24 @@ class ToolExecutor:
 
             now = time.monotonic()
             chunk_b64 = str(msg.get("data") or "")
+            expected_sha256 = str(msg.get("sha256") or "").strip().lower()
             state = self._transfers.setdefault(
                 transfer_id,
-                {"dest": dest, "total": total, "chunks": {}, "total_b64_chars": 0, "updated_at": now},
+                {
+                    "dest": dest,
+                    "total": total,
+                    "chunks": {},
+                    "total_b64_chars": 0,
+                    "sha256": "",
+                    "updated_at": now,
+                },
             )
             if state["total"] != total:
                 raise ValueError(
                     f"Inconsistent chunk total for transfer '{transfer_id}': expected {state['total']}, got {total}."
                 )
+            if expected_sha256:
+                state["sha256"] = expected_sha256
             prev_b64 = state["chunks"].get(seq, "")
             next_b64_chars = int(state.get("total_b64_chars", 0)) - len(prev_b64) + len(chunk_b64)
             if next_b64_chars > MAX_TRANSFER_B64_CHARS:
@@ -541,10 +692,16 @@ class ToolExecutor:
                         f"Incomplete file transfer: received {len(state['chunks'])}/{total} chunks (missing chunk {missing[0]})."
                     )
                 assembled_b64 = "".join(state["chunks"][i] for i in range(total))
-                payload = base64.b64decode(assembled_b64)
+                payload = _decode_base64_strict(assembled_b64, "data")
                 if len(payload) > MAX_TRANSFER_BYTES:
                     raise ValueError(
                         f"Transfer ({len(payload)} bytes) exceeds maximum allowed size of {MAX_TRANSFER_BYTES} bytes."
+                    )
+                actual_sha256 = hashlib.sha256(payload).hexdigest().lower()
+                expected = str(state.get("sha256") or "").strip().lower()
+                if expected and actual_sha256 != expected:
+                    raise ValueError(
+                        f"FileCorruptError: SHA-256 checksum mismatch for '{dest.name}' (expected {expected}, got {actual_sha256})."
                     )
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(payload)
@@ -557,7 +714,11 @@ class ToolExecutor:
                     "seq": seq,
                     "ok": True,
                     "message": ok_msg,
-                    "result": {"path": str(dest), "bytes_written": len(payload)},
+                    "result": {
+                        "path": str(dest),
+                        "bytes_written": len(payload),
+                        "sha256": actual_sha256,
+                    },
                     "error": None,
                 }
 
@@ -585,3 +746,4 @@ class ToolExecutor:
                 "result": None,
                 "error": err_msg,
             }
+

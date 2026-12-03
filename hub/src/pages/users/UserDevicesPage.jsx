@@ -128,7 +128,9 @@ export function UserDevicesPage({
           <Text as="span" variant="label">Agent WSS URL</Text>
           <pre className="mono-pre">{`${wsProto}${host}/ws/agent`}</pre>
           <Text as="span" variant="label">Direct Device MCP URL</Text>
-          <pre className="mono-pre">{`${origin}/mcp/${encodeURIComponent(issuedCreds.deviceId)}`}</pre>
+          <pre className="mono-pre">{`${origin}/mcp/${encodeURIComponent(issuedCreds.deviceId)}?token=${encodeURIComponent(issuedCreds.token)}`}</pre>
+          <Text as="span" variant="label">Direct Device Auth Header</Text>
+          <pre className="mono-pre">{`Authorization: Bearer ${issuedCreds.token}`}</pre>
           <div className="table-actions">
             <Button
               size="sm"
@@ -136,6 +138,18 @@ export function UserDevicesPage({
               onClick={() => copyText(issuedCreds.token, "Device token")}
             >
               <Icon name="copy" size={12} /> Copy token
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() =>
+                copyText(
+                  `${origin}/mcp/${encodeURIComponent(issuedCreds.deviceId)}?token=${encodeURIComponent(issuedCreds.token)}`,
+                  "Direct Device MCP URL"
+                )
+              }
+            >
+              <Icon name="copy" size={12} /> Copy Direct MCP URL
             </Button>
             {mcpHubUrl && (
               <Button
@@ -363,7 +377,13 @@ export function UserDevicesPage({
             </Button>
           }
         >
-          <Text as="span" variant="mono" color="secondary">{mcpUrl}</Text>
+          <div className="stack-sm">
+            <Text as="span" variant="mono" color="secondary">{mcpUrl}</Text>
+            <Text as="span" variant="caption" color="secondary">
+              Authenticate with your device token via query parameter or Bearer header:
+            </Text>
+            <pre className="mono-pre">{`${mcpUrl}?token=<device_token>\nAuthorization: Bearer <device_token>`}</pre>
+          </div>
         </Card>
 
         <McpEndpoints

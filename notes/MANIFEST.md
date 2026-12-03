@@ -31,5 +31,11 @@ Index of all development-time notes. Update whenever a note is added/removed.
 | `2026-11-30-012-v3-phase-progress-log.md` | 2026-11-30 | `003` (v3) — Phase completion ledger, scope-lock verification checklist & remaining-phase tracker (`0 / 5` completed) |
 | `2026-11-30-013-v3-error-handling-matrix.md` | 2026-11-30 | `004` (v3) — Existing error handling inventory + planned hardening matrix (`ERR2-01`..`ERR2-14`) mapped to Phases 01–05 |
 | `2026-11-30-014-v3-actual-feature-status.md` | 2026-11-30 | Ground-truth Actual Feature Status ledger (Actually Working vs Broken/Partial vs Post-Phase Unlock tracker) |
-
+| `2026-12-03-015-deep-forensic-audit-report.md` | 2026-12-03 | 100% source-code-verified deep forensic production audit report across PWA, CF Pages/DO, Node server & Python agent (24 verified bugs: 2 Critical, 6 High, 11 Medium, 5 Low) |
+| `2026-12-03-016-baseline-freeze-v4.md` | 2026-12-03 | Baseline Freeze v4 snapshot (`2026-12-03`, 48/48 combined unit tests passing, 7 SQLite tables) reconciled 1-to-1 with the 24-bug forensic audit |
+| `2026-12-03-017-v4-production-audit-and-scope-lock.md` | 2026-12-03 | `001` (v4) — Master 24-bug register (`BUG-01`..`BUG-24`) mapped to strict per-phase Scope Locks (Phases 01–05) |
+| `2026-12-03-018-v4-phase-roadmap-and-patch-plan.md` | 2026-12-03 | `002` (v4) — A-to-Z 5-Phase Implementation Roadmap & exact file/line code-patch blueprints (`BUG-01`..`BUG-24`) |
+| `2026-12-03-019-v4-phase-progress-log.md` | 2026-12-03 | `003` (v4) — Cycle 3 phase completion ledger, scope-lock checklist & remaining-phase tracker (`0 / 5` completed) |
+| `2026-12-03-020-v4-error-handling-matrix.md` | 2026-12-03 | `004` (v4) — Exhaustive existing error handling inventory + planned hardening matrix (`ERR4-01`..`ERR4-16`) mapped to Phases 01–05 |
+| `2026-12-03-021-v4-actual-feature-status.md` | 2026-12-03 | Ground-truth Actual Feature Status ledger (Working vs Dev-Only vs Broken/Partial vs Post-Phase Unlock tracker) |
 

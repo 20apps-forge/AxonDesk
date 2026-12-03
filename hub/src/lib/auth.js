@@ -24,8 +24,12 @@ function getStoredHubUrl() {
   }
 }
 
+function isDemoMode() {
+  return Boolean(import.meta.env.DEV && import.meta.env.VITE_API_MODE !== "live");
+}
+
 async function loadDemo() {
-  if (!import.meta.env.DEV) return null;
+  if (!isDemoMode()) return null;
   const mod = await import("./demoWorkspace.js");
   return mod.demoWorkspace;
 }
@@ -75,7 +79,7 @@ export function AuthProvider({ children }) {
 
   const refreshSession = useCallback(async () => {
     try {
-      if (import.meta.env.DEV) {
+      if (isDemoMode()) {
         const demo = await loadDemo();
         const setupRes = await demo.getSetupStatus();
         const isInit = Boolean(setupRes?.initialized);
@@ -132,7 +136,7 @@ export function AuthProvider({ children }) {
   }, [refreshSession]);
 
   const completeSetup = useCallback(async ({ email, password }) => {
-    if (import.meta.env.DEV) {
+    if (isDemoMode()) {
       const demo = await loadDemo();
       const res = await demo.completeInitialSetup({ email, password });
       if (res.ok && res.user) {
@@ -157,7 +161,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const loginUser = useCallback(async (credentials) => {
-    if (import.meta.env.DEV) {
+    if (isDemoMode()) {
       const demo = await loadDemo();
       const res = await demo.loginUser(credentials);
       if (res.ok && res.user) setUser(res.user);
@@ -170,7 +174,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const registerUser = useCallback(async (payload) => {
-    if (import.meta.env.DEV) {
+    if (isDemoMode()) {
       const demo = await loadDemo();
       const res = await demo.registerUser(payload);
       if (res.ok && res.user) setUser(res.user);
@@ -183,7 +187,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const loginAdmin = useCallback(async (credentials) => {
-    if (import.meta.env.DEV) {
+    if (isDemoMode()) {
       const demo = await loadDemo();
       const res = await demo.loginAdmin(credentials);
       if (res.ok && res.user) setUser(res.user);
@@ -196,7 +200,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const logout = useCallback(async () => {
-    if (import.meta.env.DEV) {
+    if (isDemoMode()) {
       const demo = await loadDemo();
       const res = await demo.logout();
       setUser(null);
@@ -209,7 +213,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const updateProfile = useCallback(async (payload) => {
-    if (import.meta.env.DEV) {
+    if (isDemoMode()) {
       const demo = await loadDemo();
       const res = await demo.updateProfile(payload);
       if (res.ok && res.user) setUser(res.user);

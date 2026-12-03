@@ -1,5 +1,12 @@
-const CACHE_NAME = "axondesk-v4";
-const SHELL_ASSETS = ["/", "/index.html", "/manifest.webmanifest"];
+const CACHE_NAME = "axondesk-v5";
+const SHELL_ASSETS = [
+  "/",
+  "/index.html",
+  "/manifest.webmanifest",
+  "/favicon.svg",
+  "/icons/icon-192.png",
+  "/icons/icon-512.png",
+];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -46,7 +53,12 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (url.origin === self.location.origin && url.pathname.startsWith("/assets/")) {
+  if (
+    url.origin === self.location.origin &&
+    (url.pathname.startsWith("/assets/") ||
+      url.pathname.startsWith("/icons/") ||
+      url.pathname === "/favicon.svg")
+  ) {
     event.respondWith(
       caches.match(request).then(
         (cached) =>

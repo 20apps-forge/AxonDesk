@@ -31,7 +31,9 @@ function getCorsOrigin(request: Request, env: HubEnv): string | null {
     const reqUrl = new URL(request.url);
     const parsedOrigin = new URL(origin);
     if (parsedOrigin.origin === reqUrl.origin) return origin;
-    const forwardedHost = request.headers.get("X-Forwarded-Host") || request.headers.get("Host");
+    const forwardedHost = (request.headers.get("X-Forwarded-Host") || request.headers.get("Host") || "")
+      .split(",")[0]
+      ?.trim();
     if (forwardedHost && parsedOrigin.host === forwardedHost) return origin;
   } catch {
     return null;
@@ -39,13 +41,37 @@ function getCorsOrigin(request: Request, env: HubEnv): string | null {
   return null;
 }
 
+function resolvePublicOrigin(request: Request): string {
+  const url = new URL(request.url);
+  const rawProto = (request.headers.get("X-Forwarded-Proto") || "")
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+  const proto = rawProto === "https" || rawProto === "http" ? rawProto : url.protocol.replace(":", "");
+  const rawHost = (request.headers.get("X-Forwarded-Host") || request.headers.get("Host") || "")
+    .split(",")[0]
+    ?.trim();
+  if (rawHost && /^[a-zA-Z0-9._:-]+$/.test(rawHost)) {
+    return `${proto}://${rawHost}`;
+  }
+  return `${proto}://${url.host}`;
+}
+
 function verifyCsrfRequest(request: Request, env: HubEnv, pathname: string): boolean {
   const method = request.method.toUpperCase();
   if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
     return true;
   }
-  // Server-to-server OAuth 2.0 discovery/registration/token exchange endpoints do not rely on session cookies
+  // Server-to-server OAuth 2.0 registration/token exchange endpoints do not rely on session cookies
   if (pathname === "/api/oauth/register" || pathname === "/api/oauth/token") {
+    return true;
+  }
+  const origin = request.headers.get("Origin");
+  if (pathname === "/api/oauth/authorize") {
+    // Consent <form method="POST"> enforces its own double-submit CSRF cookie+field and cannot attach X-Requested-With
+    if (origin && !getCorsOrigin(request, env)) {
+      return false;
+    }
     return true;
   }
   // Explicit machine / token headers are immune to browser cookie CSRF
@@ -56,7 +82,6 @@ function verifyCsrfRequest(request: Request, env: HubEnv, pathname: string): boo
   ) {
     return true;
   }
-  const origin = request.headers.get("Origin");
   if (origin && !getCorsOrigin(request, env)) {
     return false;
   }
@@ -185,12 +210,20 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
       }
     }
 
-    // Protect /api/users/* routes (active authenticated user or admin)
+    // Protect /api/users/* routes (registered user or email-authenticated admin only — block virtual admin-key)
     if (url.pathname.startsWith("/api/users")) {
       if (!context.data.sessionUser) {
         const res = Response.json(
           { ok: false, message: "User authentication required." },
           { status: 401 }
+        );
+        applyCorsHeaders(res.headers, request, env);
+        return res;
+      }
+      if (context.data.sessionUser.id === "admin-key") {
+        const res = Response.json(
+          { ok: false, message: "Workspace requires a registered user or admin email account." },
+          { status: 403 }
         );
         applyCorsHeaders(res.headers, request, env);
         return res;
@@ -244,9 +277,10 @@ export const onRequest: PagesFunction<HubEnv> = async (context) => {
             { status }
           );
           if (status === 401) {
+            const publicOrigin = resolvePublicOrigin(request);
             res.headers.set(
               "WWW-Authenticate",
-              `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource"`
+              `Bearer resource_metadata="${publicOrigin}/.well-known/oauth-protected-resource"`
             );
           }
           applyCorsHeaders(res.headers, request, env);

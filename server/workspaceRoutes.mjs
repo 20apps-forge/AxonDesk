@@ -1,11 +1,68 @@
 import { Hono } from "hono";
 import crypto from "node:crypto";
+import { createRequire } from "node:module";
+import { resolvePublicOrigin } from "./authRoutes.mjs";
+
+const hubRequire = createRequire(new URL("../hub/package.json", import.meta.url));
+const { z } = hubRequire("zod");
 
 const MAX_TIMEOUT_MS = 30_000;
 const CHUNK_CHAR_SIZE = 65_536;
 const MAX_FILES_PER_BATCH = 20;
-const MAX_FILE_B64_CHARS = 7_000_000;
-const MAX_BATCH_B64_CHARS = 14_000_000;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_BATCH_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_B64_CHARS = Math.ceil(MAX_FILE_BYTES / 3) * 4;
+const MAX_BATCH_B64_CHARS = Math.ceil(MAX_BATCH_BYTES / 3) * 4;
+
+const ALLOWED_USER_TOOLS = [
+  "get_system_info",
+  "execute_command",
+  "read_file",
+  "write_file",
+  "list_directory",
+  "delete_path",
+];
+
+const USER_TOOL_ARGS_SCHEMAS = {
+  get_system_info: z.record(z.unknown()).optional().default({}),
+  execute_command: z.object({
+    command: z.string().trim().min(1, "command is required."),
+    timeout_sec: z.number().min(1).max(30).optional(),
+    shell: z.enum(["auto", "powershell"]).optional(),
+  }),
+  read_file: z.object({
+    path: z.string().trim().min(1, "path is required."),
+    offset: z.number().int().min(0).optional(),
+    length: z.number().int().min(1).max(500).optional(),
+  }),
+  write_file: z
+    .object({
+      path: z.string().trim().min(1, "path is required."),
+      content: z.string().optional(),
+      content_base64: z.string().optional(),
+      mode: z.enum(["rewrite", "append"]).optional(),
+    })
+    .refine((a) => a.content !== undefined || a.content_base64 !== undefined, {
+      message: "Either 'content' or 'content_base64' is required.",
+    }),
+  list_directory: z.object({
+    path: z.string().trim().min(1, "path is required."),
+    depth: z.number().int().min(1).max(5).optional(),
+  }),
+  delete_path: z.object({
+    path: z.string().trim().min(1, "path is required."),
+  }),
+};
+
+const USER_TOOL_ENVELOPE_SCHEMA = z.object({
+  deviceId: z.string().trim().min(1, "deviceId and tool are required."),
+  tool: z.enum(ALLOWED_USER_TOOLS, {
+    errorMap: () => ({
+      message: `Unsupported tool. Allowed tools: ${ALLOWED_USER_TOOLS.join(", ")}.`,
+    }),
+  }),
+  args: z.record(z.unknown()).optional(),
+});
 
 function formatToolOutput(result) {
   if (!result || typeof result !== "object") return null;
@@ -75,22 +132,42 @@ export async function invokeDeviceTool(authDb, broker, { userId, deviceId, tool,
   }
 
   if (cleanTool === "get_system_info" && !broker.hasLiveSocket(cleanDeviceId)) {
+    const hasTelemetry = row.last_seen !== null;
+    const msg = hasTelemetry
+      ? `Device '${cleanDeviceId}' is offline; returning last recorded telemetry.`
+      : `Device '${cleanDeviceId}' is offline.`;
+    const offlineData = {
+      os_info: row.os_info,
+      hostname: row.hostname ?? null,
+      cpu_percent: row.cpu_percent,
+      cpu_count: row.cpu_count ?? null,
+      ram_percent: row.ram_percent,
+      ram_used_mb: row.ram_used_mb,
+      ram_total_mb: row.ram_total_mb,
+      disk_total_gb: row.disk_total_gb ?? null,
+      disk_free_gb: row.disk_free_gb ?? null,
+      uptime_sec: row.uptime_sec ?? null,
+      agent_state: "offline",
+    };
+    authDb.writeLog(
+      logUserId,
+      cleanDeviceId,
+      cleanTool,
+      summary,
+      hasTelemetry ? "ok" : "error",
+      Date.now() - started,
+      hasTelemetry ? null : msg,
+      hasTelemetry ? JSON.stringify(offlineData) : msg,
+      deviceNickname
+    );
     return {
-      status: row.last_seen !== null ? 200 : 503,
+      status: hasTelemetry ? 200 : 503,
       body: {
-        ok: row.last_seen !== null,
-        message:
-          row.last_seen !== null
-            ? `Device '${cleanDeviceId}' is offline; returning last recorded telemetry.`
-            : `Device '${cleanDeviceId}' is offline.`,
-        data: {
-          os_info: row.os_info,
-          cpu_percent: row.cpu_percent,
-          ram_percent: row.ram_percent,
-          ram_used_mb: row.ram_used_mb,
-          ram_total_mb: row.ram_total_mb,
-          agent_state: "offline",
-        },
+        ok: hasTelemetry,
+        message: msg,
+        device_id: cleanDeviceId,
+        device_nickname: deviceNickname,
+        data: offlineData,
       },
     };
   }
@@ -120,6 +197,15 @@ export async function invokeDeviceTool(authDb, broker, { userId, deviceId, tool,
     },
     Math.min(effectiveTimeoutSec * 1000 + 3000, MAX_TIMEOUT_MS + 3000)
   );
+
+  if (
+    cleanTool === "get_system_info" &&
+    res.ok &&
+    res.result &&
+    typeof res.result === "object"
+  ) {
+    authDb.recordDeviceHeartbeat(cleanDeviceId, res.result);
+  }
 
   const logStatus = res.ok ? "ok" : res.timedOut ? "timeout" : "error";
   const outputText = formatToolOutput(res.result) ?? (res.ok ? null : res.message);
@@ -253,7 +339,7 @@ export function createUserWorkspaceRoutes(authDb, broker) {
     if (!res.ok) {
       return c.json({ ok: false, message: res.message }, res.status || 400);
     }
-    const origin = new URL(c.req.url).origin;
+    const origin = resolvePublicOrigin(c);
     const mcpUrl = `${origin}/mcp/hub?token=${encodeURIComponent(res.token)}`;
     return c.json({
       ok: true,
@@ -271,7 +357,7 @@ export function createUserWorkspaceRoutes(authDb, broker) {
     if (!res.ok) {
       return c.json({ ok: false, message: res.message }, res.status || 400);
     }
-    const origin = new URL(c.req.url).origin;
+    const origin = resolvePublicOrigin(c);
     const mcpUrl = `${origin}/mcp/hub?token=${encodeURIComponent(res.token)}`;
     return c.json({
       ok: true,
@@ -295,7 +381,7 @@ export function createUserWorkspaceRoutes(authDb, broker) {
     if (!body || typeof body !== "object") {
       return c.json({ ok: false, message: "Invalid MCP client payload." }, 400);
     }
-    const origin = new URL(c.req.url).origin;
+    const origin = resolvePublicOrigin(c);
     const result = authDb.createMcpClient({
       userId: user.id,
       name: body.name,
@@ -323,7 +409,7 @@ export function createUserWorkspaceRoutes(authDb, broker) {
   router.post("/mcp-clients/:id/rotate", (c) => {
     const user = c.get("sessionUser");
     const id = decodeURIComponent(c.req.param("id"));
-    const origin = new URL(c.req.url).origin;
+    const origin = resolvePublicOrigin(c);
     const result = authDb.rotateMcpClientSecret({
       userId: user.id,
       clientId: id,
@@ -365,6 +451,7 @@ export function createUserWorkspaceRoutes(authDb, broker) {
       args: {
         command,
         ...(body?.timeout_sec !== undefined ? { timeout_sec: body.timeout_sec } : {}),
+        ...(body?.shell === "auto" || body?.shell === "powershell" ? { shell: body.shell } : {}),
       },
     });
     return c.json(res.body, res.status);
@@ -372,17 +459,27 @@ export function createUserWorkspaceRoutes(authDb, broker) {
 
   router.post("/tools", async (c) => {
     const user = c.get("sessionUser");
-    const body = await c.req.json().catch(() => null);
-    const deviceId = typeof body?.deviceId === "string" ? body.deviceId.trim() : "";
-    const tool = typeof body?.tool === "string" ? body.tool.trim() : "";
-    if (!deviceId || !tool) {
-      return c.json({ ok: false, message: "deviceId and tool are required." }, 400);
+    const raw = await c.req.json().catch(() => null);
+    const parsed = USER_TOOL_ENVELOPE_SCHEMA.safeParse(raw);
+    if (!parsed.success) {
+      return c.json(
+        { ok: false, message: parsed.error.issues[0]?.message || "deviceId and tool are required." },
+        400
+      );
+    }
+    const argsSchema = USER_TOOL_ARGS_SCHEMAS[parsed.data.tool];
+    const argsParsed = argsSchema.safeParse(parsed.data.args ?? {});
+    if (!argsParsed.success) {
+      return c.json(
+        { ok: false, message: argsParsed.error.issues[0]?.message || `Invalid arguments for ${parsed.data.tool}.` },
+        400
+      );
     }
     const res = await invokeDeviceTool(authDb, broker, {
       userId: user.id,
-      deviceId,
-      tool,
-      args: body?.args && typeof body.args === "object" ? body.args : {},
+      deviceId: parsed.data.deviceId,
+      tool: parsed.data.tool,
+      args: argsParsed.data || {},
     });
     return c.json(res.body, res.status);
   });
@@ -433,6 +530,17 @@ export function createUserWorkspaceRoutes(authDb, broker) {
     for (const file of files) {
       const started = Date.now();
       const b64 = String(file.data || "");
+      let fileSha256 = "";
+      try {
+        const rawBuf = Buffer.from(b64, "base64");
+        if (rawBuf.byteLength > 5 * 1024 * 1024) {
+          return c.json({ ok: false, message: `File '${file.name}' exceeds the 5 MB transfer limit.` }, 413);
+        }
+        fileSha256 = crypto.createHash("sha256").update(rawBuf).digest("hex");
+      } catch {
+        return c.json({ ok: false, message: `Invalid base64 payload for '${file.name}'.` }, 400);
+      }
+
       const totalChunks = Math.max(1, Math.ceil(b64.length / CHUNK_CHAR_SIZE));
       const transferId = crypto.randomUUID();
       let fileOk = true;
@@ -455,6 +563,7 @@ export function createUserWorkspaceRoutes(authDb, broker) {
             multi_file: files.length > 1,
             op: "push",
             data: chunkData,
+            ...(seq === totalChunks - 1 ? { sha256: fileSha256 } : {}),
           },
           15_000
         );
@@ -478,7 +587,7 @@ export function createUserWorkspaceRoutes(authDb, broker) {
         fileOk ? null : fileMsg,
         fileMsg
       );
-      results.push({ name: file.name, ok: fileOk, message: fileMsg });
+      results.push({ name: file.name, ok: fileOk, message: fileMsg, sha256: fileSha256 });
     }
 
     const failed = results.filter((r) => !r.ok);
@@ -493,6 +602,149 @@ export function createUserWorkspaceRoutes(authDb, broker) {
       },
       failed.length === 0 ? 200 : 502
     );
+  });
+
+  router.post("/files/pull", async (c) => {
+    const started = Date.now();
+    const user = c.get("sessionUser");
+    const body = await c.req.json().catch(() => null);
+    const deviceId = typeof body?.deviceId === "string" ? body.deviceId.trim() : "";
+    const remotePath = typeof body?.remotePath === "string" ? body.remotePath.trim() : "";
+
+    if (!deviceId || !remotePath) {
+      return c.json({ ok: false, message: "deviceId and remotePath are required." }, 400);
+    }
+
+    const row = authDb.findDevice(deviceId);
+    if (!row || row.user_id !== user.id) {
+      return c.json({ ok: false, message: `Device '${deviceId}' not found.` }, 404);
+    }
+    if (row.paused === 1 || row.status === "paused") {
+      const msg = `Device '${deviceId}' is paused.`;
+      authDb.writeLog(user.id, deviceId, "file_pull", remotePath, "rejected", 0, msg, msg);
+      return c.json({ ok: false, message: msg }, 423);
+    }
+    if (!broker.hasLiveSocket(deviceId)) {
+      const msg = `Device '${deviceId}' is offline.`;
+      authDb.writeLog(user.id, deviceId, "file_pull", remotePath, "error", 0, msg, msg);
+      return c.json({ ok: false, message: msg }, 503);
+    }
+
+    const transferId = crypto.randomUUID();
+    const firstAckId = `${transferId}:0`;
+    const firstRes = await broker.dispatchToAgent(
+      deviceId,
+      firstAckId,
+      {
+        type: "file_chunk",
+        op: "pull",
+        transfer_id: transferId,
+        request_id: firstAckId,
+        seq: 0,
+        remote_path: remotePath,
+        chunk_size: CHUNK_CHAR_SIZE,
+      },
+      15_000
+    );
+
+    if (!firstRes.ok) {
+      const status = firstRes.timedOut ? 504 : 502;
+      authDb.writeLog(
+        user.id,
+        deviceId,
+        "file_pull",
+        remotePath,
+        firstRes.timedOut ? "timeout" : "error",
+        Date.now() - started,
+        firstRes.message,
+        firstRes.message
+      );
+      return c.json({ ok: false, message: firstRes.message }, status);
+    }
+
+    const firstMeta =
+      firstRes.result && typeof firstRes.result === "object" ? firstRes.result : {};
+    const totalChunks = Math.max(1, Number(firstMeta.total || 1));
+    const chunks = [String(firstMeta.data || "")];
+
+    for (let seq = 1; seq < totalChunks; seq++) {
+      const ackId = `${transferId}:${seq}`;
+      const chunkRes = await broker.dispatchToAgent(
+        deviceId,
+        ackId,
+        {
+          type: "file_chunk",
+          op: "pull",
+          transfer_id: transferId,
+          request_id: ackId,
+          seq,
+          remote_path: remotePath,
+          chunk_size: CHUNK_CHAR_SIZE,
+        },
+        15_000
+      );
+      if (!chunkRes.ok) {
+        const status = chunkRes.timedOut ? 504 : 502;
+        authDb.writeLog(
+          user.id,
+          deviceId,
+          "file_pull",
+          remotePath,
+          chunkRes.timedOut ? "timeout" : "error",
+          Date.now() - started,
+          chunkRes.message,
+          chunkRes.message
+        );
+        return c.json({ ok: false, message: chunkRes.message }, status);
+      }
+      const chunkMeta =
+        chunkRes.result && typeof chunkRes.result === "object" ? chunkRes.result : {};
+      chunks.push(String(chunkMeta.data || ""));
+    }
+
+    const fullB64 = chunks.join("");
+    const rawBuf = Buffer.from(fullB64, "base64");
+    if (rawBuf.byteLength > 5 * 1024 * 1024) {
+      const msg = `File exceeds the 5 MB pull limit (${rawBuf.byteLength} bytes).`;
+      authDb.writeLog(user.id, deviceId, "file_pull", remotePath, "error", Date.now() - started, msg, msg);
+      return c.json({ ok: false, message: msg }, 413);
+    }
+
+    const actualSha256 = crypto.createHash("sha256").update(rawBuf).digest("hex").toLowerCase();
+    const expectedSha256 = String(firstMeta.sha256 || "").trim().toLowerCase();
+    if (expectedSha256 && actualSha256 !== expectedSha256) {
+      const msg = `FileCorruptError: SHA-256 checksum mismatch (expected ${expectedSha256}, got ${actualSha256}).`;
+      authDb.writeLog(user.id, deviceId, "file_pull", remotePath, "error", Date.now() - started, msg, msg);
+      return c.json({ ok: false, message: msg }, 502);
+    }
+
+    const fileName =
+      String(firstMeta.name || "").trim() ||
+      remotePath.split(/[\\/]/).filter(Boolean).pop() ||
+      "download.bin";
+    const resolvedPath = String(firstMeta.path || remotePath);
+    const okMessage = firstRes.message || `Pulled ${fileName} (${rawBuf.byteLength} bytes).`;
+
+    authDb.writeLog(
+      user.id,
+      deviceId,
+      "file_pull",
+      `${resolvedPath} (${rawBuf.byteLength} B)`,
+      "ok",
+      Date.now() - started,
+      null,
+      okMessage
+    );
+
+    return c.json({
+      ok: true,
+      message: okMessage,
+      name: fileName,
+      path: resolvedPath,
+      size: rawBuf.byteLength,
+      sha256: actualSha256,
+      data: fullB64,
+    });
   });
 
   return router;

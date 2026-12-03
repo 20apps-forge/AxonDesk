@@ -71,12 +71,12 @@ export function McpClientsManager({
   const [credentialsModal, setCredentialsModal] = useState(null);
   const [configTab, setConfigTab] = useState("json");
 
-  const origin = useMemo(() => {
-    const { hubUrl } = getHubSettings();
-    if (hubUrl) return hubUrl.replace(/\/+$/, "");
-    if (typeof window !== "undefined") return window.location.origin;
-    return "https://hub.example.com";
-  }, []);
+  const resolvedHubUrl = getHubSettings().hubUrl;
+  const origin = resolvedHubUrl
+    ? resolvedHubUrl.replace(/\/+$/, "")
+    : typeof window !== "undefined"
+      ? window.location.origin
+      : "https://hub.example.com";
 
   const unifiedEndpoint = `${origin}/mcp/hub`;
 
@@ -284,9 +284,13 @@ export function McpClientsManager({
       label: "Actions",
       render: (row) => {
         const isBusy = busyId === row.id;
-        const copyableUrl =
-          row.auth_mode === "no_auth" || row.auth_type === "query_token"
-            ? ""
+        const isOneTimeSecretUrl =
+          row.auth_mode === "no_auth" ||
+          row.auth_type === "none" ||
+          row.auth_type === "query_token";
+        const baseRouteUrl =
+          row.auth_mode === "no_auth" || row.auth_type === "none"
+            ? `${origin}/mcp/c/${encodeURIComponent(row.id)}/`
             : unifiedEndpoint;
         return (
           <div className="table-actions">
@@ -295,10 +299,25 @@ export function McpClientsManager({
               variant="secondary"
               disabled={isBusy}
               onClick={() => {
-                if (copyableUrl) {
-                  copyToClipboard(copyableUrl, "Endpoint URL");
+                if (!isOneTimeSecretUrl) {
+                  copyToClipboard(unifiedEndpoint, "Endpoint URL");
+                } else if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                  navigator.clipboard
+                    .writeText(baseRouteUrl)
+                    .then(() => {
+                      toast.info(
+                        "Base route copied. One-time secret URLs are shown once—click Rotate to issue a new full URL."
+                      );
+                    })
+                    .catch(() => {
+                      toast.info(
+                        "One-time secret URLs are shown once on creation. Click Rotate to issue a new full URL."
+                      );
+                    });
                 } else {
-                  toast.info("Rotate secret to reveal full URL.");
+                  toast.info(
+                    "One-time secret URLs are shown once on creation. Click Rotate to issue a new full URL."
+                  );
                 }
               }}
             >

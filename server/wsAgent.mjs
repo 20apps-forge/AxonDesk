@@ -80,6 +80,7 @@ class NodeWsClient {
     this.authenticated = false;
     this.deviceId = "";
     this.userId = "";
+    this.lastActivityAt = Date.now();
     this._buffer = Buffer.alloc(0);
     this._fragments = [];
     this._fragmentBytes = 0;
@@ -92,6 +93,16 @@ class NodeWsClient {
     try {
       const data = Buffer.from(JSON.stringify(obj), "utf8");
       this.socket.write(encodeWsFrame(0x1, data));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  sendPing() {
+    if (this.closed || this.socket.destroyed) return false;
+    try {
+      this.socket.write(encodeWsFrame(0x9, Buffer.alloc(0)));
       return true;
     } catch {
       return false;
@@ -118,7 +129,14 @@ class NodeWsClient {
   }
 }
 
-export function createAgentBroker(authDb, { authTimeoutMs = AUTH_TIMEOUT_MS } = {}) {
+export function createAgentBroker(
+  authDb,
+  {
+    authTimeoutMs = AUTH_TIMEOUT_MS,
+    heartbeatStaleMs = HEARTBEAT_STALE_MS,
+    pingIntervalMs = 10_000,
+  } = {}
+) {
   /** @type {Map<string, Set<NodeWsClient>>} */
   const deviceSockets = new Map();
   /** @type {Map<string, (res: any) => void>} */
@@ -131,7 +149,10 @@ export function createAgentBroker(authDb, { authTimeoutMs = AUTH_TIMEOUT_MS } = 
   }
 
   function hasLiveSocket(deviceId) {
-    return getSockets(deviceId).some((c) => c.authenticated && !c.closed);
+    const now = Date.now();
+    return getSockets(deviceId).some(
+      (c) => c.authenticated && !c.closed && now - (c.lastActivityAt || 0) <= heartbeatStaleMs
+    );
   }
 
   function addSocket(deviceId, client) {
@@ -169,6 +190,52 @@ export function createAgentBroker(authDb, { authTimeoutMs = AUTH_TIMEOUT_MS } = 
         deviceSockets.delete(client.deviceId);
         authDb.markDeviceDisconnected(client.deviceId);
         failPendingForDevice(client.deviceId);
+      }
+    }
+  }
+
+  function reapStaleSockets() {
+    const now = Date.now();
+    for (const [, set] of Array.from(deviceSockets.entries())) {
+      for (const client of Array.from(set)) {
+        if (client.closed || client.socket.destroyed) {
+          removeSocket(client);
+          continue;
+        }
+        if (now - (client.lastActivityAt || 0) > heartbeatStaleMs) {
+          client.close(4008, "Heartbeat timeout");
+          removeSocket(client);
+          continue;
+        }
+        if (client.authenticated) {
+          client.sendPing();
+        }
+      }
+    }
+  }
+
+  const reaperTimer = setInterval(reapStaleSockets, pingIntervalMs);
+  reaperTimer.unref?.();
+
+  function shutdown() {
+    clearInterval(reaperTimer);
+    for (const [, set] of Array.from(deviceSockets.entries())) {
+      for (const client of Array.from(set)) {
+        try {
+          client.close(1001, "Server shutting down");
+        } catch {
+          /* ignore */
+        }
+        removeSocket(client);
+      }
+    }
+    for (const [reqId, resolver] of Array.from(pending.entries())) {
+      pending.delete(reqId);
+      pendingDevice.delete(reqId);
+      try {
+        resolver({ ok: false, message: "Server shutting down." });
+      } catch {
+        /* ignore */
       }
     }
   }
@@ -268,6 +335,7 @@ export function createAgentBroker(authDb, { authTimeoutMs = AUTH_TIMEOUT_MS } = 
       client.authenticated = true;
       client.deviceId = deviceId;
       client.userId = check.userId;
+      client.lastActivityAt = Date.now();
       addSocket(deviceId, client);
 
       authDb.markDeviceAuthenticated(deviceId, {
@@ -403,6 +471,7 @@ export function createAgentBroker(authDb, { authTimeoutMs = AUTH_TIMEOUT_MS } = 
       client.deviceId = deviceId;
       client.userId = preUserId;
       client.authenticated = preAuth;
+      client.lastActivityAt = Date.now();
 
       if (preAuth) {
         for (const existing of getSockets(deviceId)) {
@@ -443,6 +512,7 @@ export function createAgentBroker(authDb, { authTimeoutMs = AUTH_TIMEOUT_MS } = 
           while (!client.closed) {
             const frame = tryDecodeWsFrame(client._buffer);
             if (!frame) break;
+            client.lastActivityAt = Date.now();
             client._buffer = client._buffer.subarray(frame.bytesConsumed);
 
             if (frame.opcode === 0x8) {
@@ -507,9 +577,11 @@ export function createAgentBroker(authDb, { authTimeoutMs = AUTH_TIMEOUT_MS } = 
   }
 
   return {
-    HEARTBEAT_STALE_MS,
+    HEARTBEAT_STALE_MS: heartbeatStaleMs,
     getSockets,
     hasLiveSocket,
+    reapStaleSockets,
+    shutdown,
     closeDeviceSockets,
     sendControlToDevice,
     dispatchToAgent,

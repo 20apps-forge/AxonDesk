@@ -924,6 +924,66 @@ export const demoWorkspace = {
     return { ok: true, message: `All ${files.length} file(s) transferred (Demo).` };
   },
 
+  async userPullFile({ deviceId, remotePath }) {
+    const state = readState();
+    const user = getCurrentUser(state);
+    const device = state.devices.find((d) => d.id === deviceId && d.user_id === user?.id);
+    if (!device) return { ok: false, message: `Device '${deviceId}' not found.` };
+    if (device.paused) return { ok: false, message: `Device '${deviceId}' is paused.` };
+    if (device.status !== "online") {
+      return { ok: false, message: `Device '${deviceId}' is offline.` };
+    }
+    const cleanPath = String(remotePath || "").trim();
+    if (!cleanPath) {
+      return { ok: false, message: "deviceId and remotePath are required." };
+    }
+    const name = cleanPath.split(/[\\/]/).filter(Boolean).pop() || "download.txt";
+    const textContent = `[AxonDesk Demo Pull]\ndevice=${deviceId}\npath=${cleanPath}\nstatus=verified\n`;
+    const bytes = new TextEncoder().encode(textContent);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    const b64 = typeof btoa === "function" ? btoa(binary) : Buffer.from(bytes).toString("base64");
+    let sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    if (typeof crypto !== "undefined" && crypto.subtle) {
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      sha256 = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+    const now = new Date().toISOString();
+    const message = `Pulled ${name} (${bytes.byteLength} bytes, Demo).`;
+    state.logs.unshift({
+      id: Date.now(),
+      time: now,
+      created_at: now,
+      user_id: user.id,
+      deviceId,
+      device_id: deviceId,
+      device_nickname: device.nickname || device.name || deviceId,
+      tool: "file_pull",
+      tool_name: "file_pull",
+      command: `${cleanPath} (${bytes.byteLength} B)`,
+      summary: `${cleanPath} (${bytes.byteLength} B)`,
+      status: "ok",
+      ok: true,
+      duration_ms: 22,
+      message,
+      output: `${name} | sha256=${sha256}`,
+    });
+    writeState(state);
+    return {
+      ok: true,
+      message,
+      name,
+      path: cleanPath,
+      size: bytes.byteLength,
+      sha256,
+      data: b64,
+    };
+  },
+
   // --- Admin Panel ---
   async adminGetStats() {
     const state = readState();

@@ -261,7 +261,20 @@ export async function handleUnifiedHubMcpRequest(
   env: HubEnv,
   userId: string
 ): Promise<Response> {
-  const devices = await fetchUserDevices(env, userId);
+  let isInitialize = false;
+  if (request.method === "POST") {
+    const preview = (await request
+      .clone()
+      .json()
+      .catch(() => null)) as { method?: string } | Array<{ method?: string }> | null;
+    if (Array.isArray(preview)) {
+      isInitialize = preview.some((item) => item?.method === "initialize");
+    } else if (preview && typeof preview === "object") {
+      isInitialize = preview.method === "initialize";
+    }
+  }
+
+  const devices = isInitialize ? await fetchUserDevices(env, userId) : [];
   const server = createUnifiedHubMcpServer(env, userId, devices);
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,

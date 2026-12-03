@@ -34,6 +34,11 @@ export const onRequestPost: PagesFunction<HubEnv> = async ({ request, env }) => 
     });
   }
 
+  const clientIp =
+    (request.headers.get("CF-Connecting-IP") || "").trim() ||
+    (request.headers.get("X-Forwarded-For") || "").split(",")[0]?.trim() ||
+    "unknown";
+
   const basic = parseBasicAuth(request.headers.get("Authorization"));
   if (!payload.client_id && basic.clientId) payload.client_id = basic.clientId;
   if (!payload.client_secret && basic.clientSecret) payload.client_secret = basic.clientSecret;
@@ -41,15 +46,19 @@ export const onRequestPost: PagesFunction<HubEnv> = async ({ request, env }) => 
   const res = await getHubStub(env).fetch("https://do/internal/oauth/token", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, clientIp }),
   });
+
+  const headers = new Headers({
+    "Content-Type": "application/json",
+    "Cache-Control": "no-store",
+    Pragma: "no-cache",
+  });
+  const retryAfter = res.headers.get("Retry-After");
+  if (retryAfter) headers.set("Retry-After", retryAfter);
 
   return new Response(await res.text(), {
     status: res.status,
-    headers: {
-      "Content-Type": "application/json",
-      "Cache-Control": "no-store",
-      Pragma: "no-cache",
-    },
+    headers,
   });
 };

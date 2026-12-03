@@ -57,6 +57,9 @@ export function CommandLogs({
       });
       const message = result?.message ?? result?.error ?? "Command executed.";
       const ok = !result || result.ok !== false;
+      if (ok) {
+        setCommand("");
+      }
       setLastResult({
         deviceId: targetDevice,
         deviceNickname: targetNickname,
